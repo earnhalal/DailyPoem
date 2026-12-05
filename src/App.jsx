@@ -1195,6 +1195,29 @@ function novelProgressOf(nv, published) {
   };
 }
 
+/* ---------- Back button navigation ----------
+   Har khuli hui screen apne priority ke saath ek handler register karti hai.
+   Back dabane par sab se gehri screen (sab se zyada priority) pehle band hoti
+   hai; jab kuch khula na ho tab hi app band hoti hai. Pehle ye handling bilkul
+   nahi thi — is liye kisi bhi page se back dabane par app hi band ho jati thi. */
+const backHandlers = new Map();
+function registerBack(id, priority, fn) { backHandlers.set(id, { priority, fn }); }
+function unregisterBack(id) { backHandlers.delete(id); }
+function runBack() {
+  let best = null;
+  for (const h of backHandlers.values()) if (!best || h.priority > best.priority) best = h;
+  if (best) { best.fn(); return true; }
+  return false;
+}
+function useBack(id, priority, active, fn) {
+  useEffect(() => {
+    if (!active) return undefined;
+    registerBack(id, priority, fn);
+    return () => unregisterBack(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, priority, active]);
+}
+
 function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
   const notify = toast || (() => {});
   const [activeId, setActiveId] = useState(null);
@@ -1212,6 +1235,8 @@ function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
     if (onConsumeOpenRequest) onConsumeOpenRequest();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openRequest]);
+
+  useBack('novel-detail', 30, !!activeId, () => { setPendingOpen(null); setActiveId(null); });
 
   const active = novels.find(nv => nv.id === activeId) || null;
 
@@ -1275,6 +1300,7 @@ function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
 function NovelDetail({ toast, novel: nv, onBack, openN, onConsumeOpen }) {
   const notify = toast || (() => {});
   const [reading, setReading] = useState(null);
+  useBack('novel-reader', 40, !!reading, () => setReading(null));
   const [readSet, setReadSet] = useState(() => { const v = lsJson(novelReadKey(nv.id), []); return Array.isArray(v) ? v : []; });
   const [posMap, setPosMap] = useState(() => { const v = lsJson(novelPosKey(nv.id), {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; });
   const [bookmarks, setBookmarks] = useState(() => { const v = lsJson(novelBmKey(nv.id), []); return Array.isArray(v) ? v : []; });
@@ -2830,6 +2856,32 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const pickLang = v => { lsSet(LANG_KEY, v); setDisplayLang(v); setLang(v); };
   useEffect(() => { rescheduleAlerts(); initAds(); }, []);
+
+  /* Back button: pehle sab se upar wala khula screen/overlay band hota hai,
+     sab band hon to hi app band hoti hai */
+  useBack('reel', 60, !!reel, () => { setReel(null); stopSpeak(); });
+  useBack('notif', 50, notifOpen, () => setNotifOpen(false));
+  useBack('more-sub', 20, tab === 'more' && moreView !== 'menu', () => setMoreView('menu'));
+  useBack('tab', 10, tab !== 'home', () => setTab('home'));
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) {
+      let handle = null;
+      let dead = false;
+      import('@capacitor/app')
+        .then(({ App: CapApp }) => {
+          if (dead) return;
+          CapApp.addListener('backButton', () => { if (!runBack()) CapApp.exitApp(); })
+            .then(h => { handle = h; })
+            .catch(() => {});
+        })
+        .catch(() => {});
+      return () => { dead = true; if (handle) handle.remove(); };
+    }
+    history.pushState({ dpBack: 1 }, '');
+    const onPop = () => { if (runBack()) history.pushState({ dpBack: 1 }, ''); };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   /* Unity banner sirf Poems (Library) tab par — tab badle ya koi overlay
      (Reel player, Notifications, intro, language chooser) khule to band.
