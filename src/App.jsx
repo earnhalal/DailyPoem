@@ -595,6 +595,7 @@ function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
         return (
           <div key={nv.id} className="ncover ncover-tap lib-card" onClick={() => setActiveId(nv.id)}>
             {nv.id === 'qaidi-e-baras' && <span className="feat-badge">✦ New</span>}
+            {nv.cover && <img className="ncover-img-lib" src={nv.cover} alt={nv.title + ' cover'} loading="lazy" />}
             <div className="ncover-urdu" dir="rtl">{nv.urduTitle}</div>
             <div className="ncover-title">{nv.title}</div>
             <span className="tag">{nv.genre || 'Drama'}</span>
@@ -823,6 +824,7 @@ function NovelDetail({ toast, novel: nv, onBack, openN, onConsumeOpen }) {
         <button className="btn" onClick={onBack}>← Novels</button>
       </div>
       <div className="ncover" style={{ marginTop: 12 }}>
+        {nv.cover && <img className="ncover-img" src={nv.cover} alt={nv.title + ' cover'} />}
         <div className="ncover-urdu" dir="rtl">{nv.urduTitle}</div>
         <div className="ncover-title">{nv.title}</div>
         <span className="tag">MintNest Studio Originals</span>
@@ -1603,6 +1605,7 @@ export default function App() {
                 <div className="section-title"><h2>Featured Novel</h2><small>Original</small></div>
                 <div className="ncover ncover-tap" onClick={() => (featuredLastPos ? openNovelEpisode(featuredNv.id, featuredLastPos.ep.n) : openNovelDetail(featuredNv.id))}>
                   {latestIsNew && <span className="feat-badge">✦ New Episode</span>}
+                  {featuredNv.cover && <img className="ncover-img" src={featuredNv.cover} alt={featuredNv.title + ' cover'} />}
                   <div className="ncover-urdu" dir="rtl">{featuredNv.urduTitle}</div>
                   <div className="ncover-title">{featuredNv.title}</div>
                   <span className="tag">{featuredNv.genre || 'Drama'}</span>

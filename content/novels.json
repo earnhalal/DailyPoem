@@ -3898,7 +3898,8 @@
           "publishAt": "2099-01-01T00:00:00+05:00"
         }
       ],
-      "status": "Coming Soon"
+      "status": "Coming Soon",
+      "cover": "https://mintneststudio.github.io/mintnest-demos/covers/junoon.webp"
     },
     {
       "id": "hurmat",
@@ -4154,7 +4155,8 @@
             "*(قسط پنجم ختم — اگلی قسط: \"امی کی خاموشی\")*"
           ]
         }
-      ]
+      ],
+      "cover": "https://mintneststudio.github.io/mintnest-demos/covers/hurmat.webp"
     }
   ]
 }
