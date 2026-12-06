@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Share } from '@capacitor/share';
 import { Filesystem, Directory } from '@capacitor/filesystem';
@@ -9,11 +9,13 @@ import { NOVELS_FALLBACK, NOVELS_REMOTE_URL } from './data/novels-data.js';
 import { BIO_LINES, BIO_CATEGORIES } from './data/bio-lines.js';
 import { fancyStyles, BIO_FRAMES, framed } from './data/fancy-text.js';
 import { initAds, showRewardedAd, showBannerAd, hideBannerAd, noteAdMilestone } from './ads.js';
-import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
+import { linesOf, LANG_KEY, LANG_OPTIONS, loadLang, setDisplayLang, secondaryOf, SecLines, stopSpeak, fitPoemText, sharePoem, copyPoem, REEL_ANIMS, ScenePicker } from './poem-shared.jsx';
+
+/* Bhari editors sirf zaroorat par load hote hain — Home/initial bundle halka rehta hai */
+const ReelPlayer = lazy(() => import('./reel.jsx').then(m => ({ default: m.ReelPlayer })));
+const PhotoCardMaker = lazy(() => import('./photo-editor.jsx').then(m => ({ default: m.PhotoCardMaker })));
 
 const FAV_KEY = 'dailypoem_favs_v1';
-
-const MUSIC_REMOTE_BASE = 'https://raw.githubusercontent.com/earnhalal/DailyPoem/main/music/';
 
 function loadFavs() {
   try { const v = JSON.parse(localStorage.getItem(FAV_KEY) || '[]'); return new Set(Array.isArray(v) ? v.filter(x => typeof x === 'string') : []); } catch { return new Set(); }
@@ -95,494 +97,6 @@ function publishedOf(nv) {
   return [...(nv.episodes || [])].sort((a, b) => a.n - b.n).filter(e => epPublishMs(e) <= now);
 }
 
-function linesOf(poem) {
-  if (poem.lang === 'ur') return poem.urdu;
-  return poem.lines;
-}
-
-/* ---------------- Poetry display language ----------------
-   Sirf TEEN options: 'ur' Urdu script, 'hi' Hindi (Devanagari), 'en' English.
-   Roman Urdu sirf data ke andar transliteration source hai — UI mein KABHI
-   render nahi hota (owner ka hukum). Secondary line ka usool:
-   ur -> koi secondary nahi (sirf Urdu, bara) · hi -> poem.hi (na ho to english)
-   en -> poem.english (na ho to hi). English poems par secondary hamesha hidden. */
-const LANG_KEY = 'dailypoem_lang';
-const LANG_OPTIONS = [
-  { id: 'ur', name: 'اردو', label: 'Urdu', sample: 'ہزاروں خواہشیں ایسی کہ ہر خواہش پہ دم نکلے' },
-  { id: 'hi', name: 'हिन्दी', label: 'Hindi', sample: 'हज़ारों ख़्वाहिशें ऐसी कि हर ख़्वाहिश पे दम निकले' },
-  { id: 'en', name: 'English', label: 'English', sample: 'A thousand desires, each one worth dying for' },
-];
-function loadLang() {
-  try {
-    const v = localStorage.getItem(LANG_KEY);
-    return LANG_OPTIONS.some(o => o.id === v) ? v : null;
-  } catch { return null; }
-}
-/* Canvas wale hisay (share card) React state se bahir hain — unke liye module mirror */
-let DISPLAY_LANG = loadLang() || 'ur';
-function setDisplayLang(v) { DISPLAY_LANG = v; }
-
-function secondaryOf(poem, lang) {
-  if (!poem || poem.lang !== 'ur' || !lang || lang === 'ur') return null;
-  const pick = a => (Array.isArray(a) && a.length ? a : null);
-  let src = null, kind = null;
-  if (lang === 'hi') { src = pick(poem.hi); kind = 'hindi'; if (!src) { src = pick(poem.english); kind = 'english'; } }
-  else if (lang === 'en') { src = pick(poem.english); kind = 'english'; if (!src) { src = pick(poem.hi); kind = 'hindi'; } }
-  return src ? { lines: src, kind } : null;
-}
-/* Secondary line ka JSX — roman class hi istemal hoti hai, hindi par font badal jata hai */
-function SecLines({ sec, single = false }) {
-  if (!sec) return null;
-  const lines = single ? sec.lines.slice(0, 1) : sec.lines;
-  return <div className={'roman' + (sec.kind === 'hindi' ? ' hindi' : '')}>{lines.map((l, i) => <div key={i}>{l}</div>)}</div>;
-}
-
-function speak(text, lang) {
-  try {
-    const synth = window.speechSynthesis;
-    if (!synth) return false;
-    const voices = synth.getVoices();
-    const want = lang === 'ur' ? 'ur' : 'en';
-    const v = voices.find(x => x.lang && x.lang.toLowerCase().startsWith(want));
-    if (!v && voices.length) return false; // list loaded hai magar matching voice nahi
-    synth.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    if (v) { u.voice = v; u.lang = v.lang; } // list abhi load nahi hui to default voice par koshish karo
-    u.rate = 0.92;
-    synth.speak(u);
-    return true;
-  } catch { return false; }
-}
-
-function stopSpeak() { try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch { /* noop */ } }
-
-function synthHasVoice(lang) {
-  try {
-    const voices = (window.speechSynthesis && window.speechSynthesis.getVoices()) || [];
-    if (!voices.length) return lang !== 'ur'; // list abhi load nahi hui — English default voice farz karo, Urdu ka guess nahi
-    return voices.some(x => x.lang && x.lang.toLowerCase().startsWith(lang === 'ur' ? 'ur' : 'en'));
-  } catch { return false; }
-}
-
-
-/* ------------- Card text layout: word-wrap + shrink-to-fit ------------- */
-let _measureCtx = null;
-function measureCtx() {
-  if (!_measureCtx) _measureCtx = document.createElement('canvas').getContext('2d');
-  return _measureCtx;
-}
-
-function wrapTextLines(ctx, lines, maxW) {
-  const out = [];
-  let widest = 0;
-  for (const raw of lines) {
-    const words = String(raw).split(/\s+/).filter(Boolean);
-    if (!words.length) { out.push(''); continue; }
-    let cur = '';
-    for (const w of words) {
-      const test = cur ? cur + ' ' + w : w;
-      if (!cur || ctx.measureText(test).width <= maxW) { cur = test; continue; }
-      out.push(cur); widest = Math.max(widest, ctx.measureText(cur).width);
-      cur = w;
-    }
-    if (cur) { out.push(cur); widest = Math.max(widest, ctx.measureText(cur).width); }
-  }
-  return { lines: out, widest };
-}
-
-/* Poora sher/nazm card par fit karo: font size step by step kam karo jab tak saari
-   lines (wrap ke baad) width mein bhi aur total height mein bhi jagah par na aa jayen.
-   Canvas render aur editor preview dono yahi layout istemal karte hain. */
-function fitPoemText({ poem, maxW, availH, scale = 1, fontStack = null, baseFs = null, stepF = null, weight = '', italic = false, letterSpacing = 0, secLines = null, secKind = null }) {
-  const isUr = poem.lang === 'ur';
-  const ctx = measureCtx();
-  const src = linesOf(poem);
-  /* secLines diya jaye to secondary wahi hoga (language system); warna purana roman.
-     Share card hamesha secLines bhejta hai taake card par roman kabhi na aaye. */
-  const romanSrc = secLines != null ? secLines : (isUr && Array.isArray(poem.roman) ? poem.roman : []);
-  const hasTitle = !isUr && !!poem.title;
-  const base = Math.round((baseFs || (isUr ? 64 : 58)) * scale);
-  const floor = isUr ? 20 : 16;
-  const useLS = !!letterSpacing;
-  let best = null;
-  for (let fs = base; fs >= floor; fs -= 2) {
-    ctx.font = fontStack
-      ? weight + (italic ? 'italic ' : '') + fs + 'px ' + fontStack
-      : (isUr ? fs + 'px "Noto Nastaliq Urdu", serif' : '600 ' + fs + 'px "Playfair Display", serif');
-    if (useLS) { try { ctx.letterSpacing = letterSpacing + 'px'; } catch { /* purani WebView */ } }
-    const fontMain = ctx.font;
-    const main = wrapTextLines(ctx, src, maxW);
-    const step = fs * (stepF || (isUr ? 2.15 : 1.42));
-    const rFs = Math.max(17, Math.round(fs * 0.54));
-    ctx.font = secKind === 'hindi' ? rFs + 'px "Noto Sans Devanagari", Inter, sans-serif' : 'italic ' + rFs + 'px "Cormorant Garamond", serif';
-    if (useLS) { try { ctx.letterSpacing = '0px'; } catch { /* noop */ } }
-    const fontRoman = ctx.font;
-    const rom = romanSrc.length ? wrapTextLines(ctx, romanSrc, maxW) : { lines: [], widest: 0 };
-    const rStep = rFs * 1.45;
-    const titleH = hasTitle ? fs * 1.5 : 0;
-    const blockH = titleH + main.lines.length * step + (rom.lines.length ? 14 + rom.lines.length * rStep : 0);
-    best = { isUr, hasTitle, titleH, fs, step, lines: main.lines, roman: rom.lines, rFs, rStep, blockH, fontMain, fontRoman, secKind };
-    if (blockH <= availH && main.widest <= maxW + 6 && rom.widest <= maxW + 6) break;
-  }
-  return best;
-}
-
-const CARD_RATIOS = [
-  { id: 'square', label: 'Square · 1:1', w: 1080, h: 1080 },
-  { id: 'portrait', label: 'Portrait · 4:5', w: 1080, h: 1350 },
-  { id: 'story', label: 'Story · 9:16', w: 1080, h: 1920 },
-];
-
-/* ---------------- Share card (canvas) ---------------- */
-async function makeShareCard(poem, scene) {
-  const W = 1080, H = 1350;
-  const canvas = document.createElement('canvas');
-  canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext('2d');
-  const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, '#241b12'); grad.addColorStop(1, '#0c0a09');
-  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
-  if (scene) {
-    try {
-      const img = new Image();
-      img.src = scene.img;
-      await img.decode();
-      ctx.globalAlpha = 0.4;
-      ctx.drawImage(img, 0, 0, W, H);
-      ctx.globalAlpha = 1;
-      const shade = ctx.createLinearGradient(0, 0, 0, H);
-      shade.addColorStop(0, 'rgba(12,10,9,.35)'); shade.addColorStop(1, 'rgba(12,10,9,.92)');
-      ctx.fillStyle = shade; ctx.fillRect(0, 0, W, H);
-    } catch { /* scene optional */ }
-  }
-  ctx.strokeStyle = 'rgba(212,175,55,.55)'; ctx.lineWidth = 3;
-  ctx.strokeRect(36, 36, W - 72, H - 72);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#d4af37';
-  ctx.font = '600 34px Inter, sans-serif';
-  ctx.fillText('\u2014 POEM OF THE DAY \u2014', W / 2, 130);
-  try {
-    await document.fonts.load('44px "Noto Nastaliq Urdu"');
-    await document.fonts.load('600 44px "Playfair Display"');
-    await document.fonts.load('italic 30px "Cormorant Garamond"');
-  } catch { /* fonts optional */ }
-  const poet = poetOf(poem.poet);
-  /* Share card ki secondary line bhi display language ke hisaab se — roman kabhi nahi.
-     Urdu mode mein card sirf Urdu ka hoga (secLines = []). */
-  const sec = secondaryOf(poem, DISPLAY_LANG);
-  const L = fitPoemText({
-    poem, maxW: W - 170, availH: H - 560, scale: 1,
-    secLines: poem.lang === 'ur' ? (sec ? sec.lines : []) : undefined,
-    secKind: sec ? sec.kind : null,
-  });
-  let y = 250 + Math.max(0, (H - 560 - L.blockH) / 2);
-  if (L.hasTitle) {
-    ctx.fillStyle = '#d4af37';
-    ctx.font = 'italic 600 ' + Math.round(L.fs * 0.78) + 'px "Playfair Display", serif';
-    ctx.fillText(poem.title, W / 2, y + L.fs * 1.02);
-    y += L.titleH;
-  }
-  ctx.fillStyle = '#f3ead8';
-  ctx.font = L.isUr ? L.fs + 'px "Noto Nastaliq Urdu", serif' : '600 ' + L.fs + 'px "Playfair Display", serif';
-  L.lines.forEach((ln, i) => ctx.fillText(ln, W / 2, y + L.step * 0.72 + i * L.step));
-  y += L.lines.length * L.step;
-  if (L.roman.length) {
-    ctx.fillStyle = '#d9cdb6';
-    ctx.font = L.secKind === 'hindi' ? L.rFs + 'px "Noto Sans Devanagari", Inter, sans-serif' : 'italic ' + L.rFs + 'px "Cormorant Garamond", serif';
-    L.roman.forEach((ln, i) => ctx.fillText(ln, W / 2, y + 14 + L.rStep * 0.72 + i * L.rStep));
-  }
-  ctx.fillStyle = '#d4af37';
-  ctx.font = '600 36px Inter, sans-serif';
-  ctx.fillText('\u2014 ' + (poem.customPoet || poet.name) + ' \u2014', W / 2, H - 190);
-  ctx.fillStyle = '#a89c8a';
-  ctx.font = '28px Inter, sans-serif';
-  ctx.fillText('DailyPoem \u2014 Shayari & Poetry Reels', W / 2, H - 110);
-  return canvas;
-}
-
-async function sharePoem(poem, scene, toast) {
-  try {
-    const canvas = await makeShareCard(poem, scene);
-    if (Capacitor.isNativePlatform()) {
-      const data = canvas.toDataURL('image/png').split(',')[1];
-      const { uri } = await Filesystem.writeFile({ path: 'dailypoem-card.png', data, directory: Directory.Cache });
-      await Share.share({ title: 'DailyPoem', files: [uri] });
-      return;
-    }
-    const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
-    const file = new File([blob], 'dailypoem.png', { type: 'image/png' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: 'DailyPoem' });
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = 'dailypoem.png'; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    toast('Card saved as an image');
-  } catch (e) {
-    if (e && /cancel/i.test(e.message || '')) return; // user ne share sheet band ki — error nahi
-    toast('Sharing is not available on this device');
-  }
-}
-
-
-async function shareCanvasFile(canvas, toast, filename) {
-  try {
-    if (Capacitor.isNativePlatform()) {
-      const data = canvas.toDataURL('image/png').split(',')[1];
-      const { uri } = await Filesystem.writeFile({ path: filename, data, directory: Directory.Cache });
-      await Share.share({ title: 'DailyPoem', files: [uri] });
-      return;
-    }
-    const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
-    const file = new File([blob], filename, { type: 'image/png' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: 'DailyPoem' }); return; }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    toast('Image saved');
-  } catch (e) { if (e && /cancel/i.test(e.message || '')) return; toast('Sharing is not available on this device'); }
-}
-
-async function shareBlobFile(blob, toast, filename) {
-  try {
-    if (Capacitor.isNativePlatform()) {
-      const buf = await blob.arrayBuffer();
-      let bin = ''; const bytes = new Uint8Array(buf); const CH = 0x8000;
-      for (let i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
-      const { uri } = await Filesystem.writeFile({ path: filename, data: btoa(bin), directory: Directory.Cache });
-      await Share.share({ title: 'DailyPoem Reel', files: [uri] });
-      toast('Video ready — choose where to share');
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast('Video downloaded');
-  } catch (e) { if (e && /cancel/i.test(e.message || '')) return; toast('Sharing is not available on this device'); }
-}
-
-/* ------------- Reel -> real MP4 video (WebCodecs) ------------- */
-/* opts: { height: 1280|1920, watermark: bool, cancelRef: {current:bool} } */
-async function exportReelVideo(poem, scene, toast, setProgress, opts = {}) {
-  if (!('VideoEncoder' in window)) { toast('Video export is not supported on this device yet'); return; }
-  try {
-    const H = opts.height === 1920 ? 1920 : 1280, W = Math.round(H * 9 / 16), FPS = 24;
-    const K = H / 1280; // 720p par 1, 1080p par 1.5 — font/bar sizes isi se scale hote hain
-    const watermark = opts.watermark !== false;
-    const lines = linesOf(poem);
-    let audioBuf = null;
-    if (poem.audio) {
-      try {
-        const resp = await fetch(poem.audio);
-        const ab = await resp.arrayBuffer();
-        const AC = window.AudioContext || window.webkitAudioContext;
-        const ac = new AC();
-        try { audioBuf = await ac.decodeAudioData(ab); } finally { ac.close().catch(() => {}); }
-      } catch { audioBuf = null; }
-    }
-    let dur = lines.length * 2.2 + 1.6;
-    if (audioBuf) dur = Math.min(40, audioBuf.duration + 0.6);
-    /* Bundled voice nahi hai (Urdu / apni poetry) to mood ki background music lagao:
-       reel ki poori duration tak loop, halki awaaz (gain 0.6), aakhir mein fade-out.
-       Music na mile to video khamosh export hogi aur aakhir mein toast se bata denge. */
-    let musicMissed = false;
-    if (!audioBuf && poem.category) {
-      try {
-        const resp = await fetch(MUSIC_REMOTE_BASE + poem.category + '.mp3');
-        if (!resp.ok) throw new Error('music http ' + resp.status);
-        const ab = await resp.arrayBuffer();
-        const AC2 = window.AudioContext || window.webkitAudioContext;
-        const ac2 = new AC2();
-        try {
-          const mb = await ac2.decodeAudioData(ab);
-          const sr = mb.sampleRate, ch = Math.min(2, mb.numberOfChannels);
-          const frames = Math.max(1, Math.floor(dur * sr));
-          const fade = Math.min(frames, Math.floor(sr * 0.8));
-          const lb = ac2.createBuffer(ch, frames, sr);
-          for (let c = 0; c < ch; c++) {
-            const src = mb.getChannelData(Math.min(c, mb.numberOfChannels - 1));
-            const dst = lb.getChannelData(c);
-            for (let i = 0; i < frames; i++) {
-              let v = src[i % src.length] * 0.6;
-              if (fade > 0 && i >= frames - fade) v *= (frames - i) / fade;
-              dst[i] = v;
-            }
-          }
-          audioBuf = lb;
-        } finally { ac2.close().catch(() => {}); }
-      } catch { musicMissed = true; }
-    }
-    const per = dur / lines.length;
-    /* User ki photo (template) pehle load karo — scene sirf tab load hota hai jab photo na ho */
-    let photoImg = null;
-    if (opts.photo && opts.photo.dataUrl) {
-      const pim = new Image();
-      pim.src = opts.photo.dataUrl;
-      try { await pim.decode(); } catch { /* proceed */ }
-      if (pim.naturalWidth) photoImg = pim;
-    }
-    const tpl = photoImg ? (['full', 'framed', 'split'].indexOf(opts.photo.template) >= 0 ? opts.photo.template : 'full') : 'scene';
-    const darkness = photoImg ? Math.min(0.8, Math.max(0, Number(opts.photo.darkness) || 0)) : 0;
-    const img = new Image();
-    if (!photoImg) {
-      img.src = scene.img;
-      try { await img.decode(); } catch { /* proceed */ }
-    }
-    try { await document.fonts.load('40px "Noto Nastaliq Urdu"'); await document.fonts.load('33px "Playfair Display"'); } catch { /* fonts optional */ }
-    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
-    const ctx = canvas.getContext('2d');
-    /* Photo templates ke liye cover-fit draw — har hissa isi hisaab se banta hai,
-       taake export aur preview ki layout ek jaisi rahe */
-    const drawCover = (im, x, y, w, h, zoom = 1) => {
-      const base = Math.max(w / im.naturalWidth, h / im.naturalHeight) * zoom;
-      const dw = im.naturalWidth * base, dh = im.naturalHeight * base;
-      ctx.drawImage(im, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
-    };
-    const rrPath = (x, y, w, h, r) => {
-      ctx.beginPath();
-      if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, r);
-      else ctx.rect(x, y, w, h);
-    };
-    const drawFrame = (t) => {
-      ctx.fillStyle = '#0b0908'; ctx.fillRect(0, 0, W, H);
-      if (tpl === 'scene') {
-        if (img && img.naturalWidth) {
-          const sc = 1 + 0.09 * (t / dur);
-          const base = Math.max(W / img.naturalWidth, H / img.naturalHeight);
-          const w = img.naturalWidth * base * sc, h = img.naturalHeight * base * sc;
-          ctx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
-        }
-        const g = ctx.createLinearGradient(0, 0, 0, H);
-        g.addColorStop(0, 'rgba(10,8,7,.42)'); g.addColorStop(0.55, 'rgba(10,8,7,.30)'); g.addColorStop(1, 'rgba(10,8,7,.80)');
-        ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-      } else if (tpl === 'full') {
-        drawCover(photoImg, 0, 0, W, H, 1 + 0.09 * (t / dur));
-        const g = ctx.createLinearGradient(0, 0, 0, H);
-        g.addColorStop(0, 'rgba(10,8,7,.42)'); g.addColorStop(0.55, 'rgba(10,8,7,.30)'); g.addColorStop(1, 'rgba(10,8,7,.80)');
-        ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-        if (darkness > 0) { ctx.fillStyle = 'rgba(0,0,0,' + (darkness * 0.85).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H); }
-      } else if (tpl === 'framed') {
-        /* Dhundli (blurred) badi photo peeche, asli photo gold frame mein upar.
-           ctx.filter har WebView mein nahi hota — pehle parakh lo; na ho to
-           halki alpha wali badi copy + gehre saye ka fallback istemal karo. */
-        let blurred = false;
-        try {
-          ctx.filter = 'blur(' + Math.round(22 * K) + 'px) brightness(' + (0.62 - darkness * 0.3).toFixed(2) + ')';
-          blurred = String(ctx.filter).indexOf('blur') >= 0;
-          if (blurred) drawCover(photoImg, 0, 0, W, H, 1.18);
-          ctx.filter = 'none';
-        } catch { try { ctx.filter = 'none'; } catch { /* noop */ } }
-        if (!blurred) {
-          ctx.globalAlpha = 0.55; drawCover(photoImg, 0, 0, W, H, 1.18); ctx.globalAlpha = 1;
-          ctx.fillStyle = 'rgba(5,4,3,' + (0.35 + darkness * 0.3).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H);
-        }
-        const fx = W * 0.11, fw = W * 0.78, fy = H * 0.05, fh = H * 0.55;
-        ctx.save(); rrPath(fx, fy, fw, fh, 14 * K); ctx.clip();
-        drawCover(photoImg, fx, fy, fw, fh, 1);
-        ctx.restore();
-        ctx.strokeStyle = '#d4af37'; ctx.lineWidth = Math.max(2, 3 * K);
-        rrPath(fx, fy, fw, fh, 14 * K); ctx.stroke();
-        const g2 = ctx.createLinearGradient(0, H * 0.58, 0, H);
-        g2.addColorStop(0, 'rgba(0,0,0,0)'); g2.addColorStop(1, 'rgba(0,0,0,.5)');
-        ctx.fillStyle = g2; ctx.fillRect(0, H * 0.58, W, H * 0.42);
-      } else { /* split — photo upar 55%, gehra panel neeche */
-        const ph = H * 0.55;
-        ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, ph); ctx.clip();
-        drawCover(photoImg, 0, 0, W, ph, 1);
-        ctx.restore();
-        if (darkness > 0) { ctx.fillStyle = 'rgba(0,0,0,' + (darkness * 0.5).toFixed(3) + ')'; ctx.fillRect(0, 0, W, ph); }
-        ctx.fillStyle = '#0d0a08'; ctx.fillRect(0, ph, W, H - ph);
-        ctx.fillStyle = '#d4af37'; ctx.fillRect(0, ph - K, W, 2 * K);
-      }
-      const barH = Math.max(3, Math.round(5 * K));
-      ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fillRect(0, 0, W, barH);
-      ctx.fillStyle = '#d4af37'; ctx.fillRect(0, 0, W * (t / dur), barH);
-      ctx.textAlign = 'center';
-      const isUr = poem.lang === 'ur';
-      const fs = (isUr ? 40 : 33) * K;
-      const step = (isUr ? 98 : 50) * K;
-      ctx.font = isUr ? fs + 'px "Noto Nastaliq Urdu", serif' : '600 ' + fs + 'px "Playfair Display", serif';
-      const totalH = lines.length * step;
-      /* Lines ka region: scene/full mein poora frame (purani layout), framed mein
-         frame ke neeche, split mein neeche wale panel mein — preview bhi yahi karti hai */
-      const rg = tpl === 'framed' ? { top: H * 0.63, bottom: H * 0.955 }
-        : tpl === 'split' ? { top: H * 0.565, bottom: H * 0.96 }
-        : { top: 0, bottom: H };
-      const y0 = rg.top + ((rg.bottom - rg.top) - totalH) / 2 + step * 0.72;
-      lines.forEach((ln, i) => {
-        const at = 0.4 + i * per;
-        if (t < at) return;
-        ctx.globalAlpha = Math.min(1, (t - at) / 0.45);
-        ctx.fillStyle = '#fdf6e3';
-        ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 10 * K;
-        ctx.fillText(ln, W / 2, y0 + i * step);
-        ctx.shadowBlur = 0; ctx.globalAlpha = 1;
-      });
-      ctx.fillStyle = '#d4af37'; ctx.font = '600 ' + Math.round(25 * K) + 'px Inter, sans-serif';
-      const poetY = (tpl === 'framed' || tpl === 'split')
-        ? Math.min(H - 36 * K, y0 + totalH + 30 * K)
-        : H - 84 * K;
-      ctx.fillText('\u2014 ' + (poem.customPoet || poetOf(poem.poet).name) + ' \u2014', W / 2, poetY);
-      if (watermark) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = 'rgba(243,234,216,.75)'; ctx.font = Math.round(20 * K) + 'px Inter, sans-serif';
-        ctx.fillText('\u2726 DailyPoem', W - 18 * K, H - 22 * K);
-        ctx.textAlign = 'center';
-      }
-    };
-    const muxer = new Muxer({
-      target: new ArrayBufferTarget(),
-      video: { codec: 'avc', width: W, height: H },
-      audio: audioBuf ? { codec: 'aac', sampleRate: audioBuf.sampleRate, numberOfChannels: Math.min(2, audioBuf.numberOfChannels) } : undefined,
-      fastStart: 'in-memory', firstTimestampBehavior: 'offset',
-    });
-    const venc = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: () => {} });
-    const vcfg = { codec: H >= 1920 ? 'avc1.64002a' : 'avc1.640028', width: W, height: H, bitrate: H >= 1920 ? 5000000 : 2400000, framerate: FPS };
-    const sup = await VideoEncoder.isConfigSupported(vcfg);
-    if (!sup.supported) { toast('Video format is not supported on this device'); return; }
-    venc.configure(vcfg);
-    if (audioBuf && 'AudioEncoder' in window) {
-      try {
-        const aenc = new AudioEncoder({ output: (chunk, meta) => muxer.addAudioChunk(chunk, meta), error: () => {} });
-        const ch = Math.min(2, audioBuf.numberOfChannels);
-        const acfg = { codec: 'mp4a.40.2', sampleRate: audioBuf.sampleRate, numberOfChannels: ch, bitrate: 128000 };
-        const asup = await AudioEncoder.isConfigSupported(acfg);
-        if (asup.supported) {
-          aenc.configure(acfg);
-          const chans = []; for (let c = 0; c < ch; c++) chans.push(audioBuf.getChannelData(c));
-          const CF = 1024;
-          for (let off = 0; off < audioBuf.length; off += CF) {
-            const n = Math.min(CF, audioBuf.length - off);
-            const buf = new ArrayBuffer(n * 4 * ch); const view = new Float32Array(buf);
-            for (let c = 0; c < ch; c++) view.set(chans[c].subarray(off, off + n), c * n);
-            const ad = new AudioData({ format: 'f32-planar', sampleRate: audioBuf.sampleRate, numberOfFrames: n, numberOfChannels: ch, timestamp: Math.round(off / audioBuf.sampleRate * 1e6), data: buf });
-            aenc.encode(ad); ad.close();
-          }
-          await aenc.flush(); aenc.close();
-        }
-      } catch { /* silent video */ }
-    }
-    const total = Math.floor(dur * FPS);
-    const cancelled = () => !!(opts.cancelRef && opts.cancelRef.current);
-    for (let f = 0; f <= total; f++) {
-      if (cancelled()) { try { venc.close(); } catch { /* noop */ } setProgress(0); toast('Export cancelled'); return; }
-      drawFrame(f / FPS);
-      const frame = new VideoFrame(canvas, { timestamp: Math.round(f * 1e6 / FPS), duration: Math.round(1e6 / FPS) });
-      venc.encode(frame, { keyFrame: f % (FPS * 2) === 0 });
-      frame.close();
-      if (venc.encodeQueueSize > 5) await new Promise(r => setTimeout(r, 10));
-      if (f % 12 === 0) { setProgress(Math.round((f / total) * 100)); await new Promise(r => setTimeout(r, 0)); }
-    }
-    if (cancelled()) { try { venc.close(); } catch { /* noop */ } setProgress(0); toast('Export cancelled'); return; }
-    await venc.flush(); venc.close();
-    muxer.finalize();
-    setProgress(100);
-    await shareBlobFile(new Blob([muxer.target.buffer], { type: 'video/mp4' }), toast, 'dailypoem-reel.mp4');
-    if (musicMissed) toast('Exported without music (music unavailable)');
-  } catch { toast('Video export failed on this device'); }
-}
 
 /* ------------- Photo card (editor state -> canvas) ------------- */
 async function makePhotoCard(o) {
@@ -651,303 +165,6 @@ async function makePhotoCard(o) {
   return canvas;
 }
 
-async function copyPoem(poem, toast) {
-  const poet = poetOf(poem.poet);
-  const lines = linesOf(poem).join('\n');
-  const head = poem.lang === 'en' && poem.title ? poem.title + '\n\n' : '';
-  const text = `${head}${lines}\n— ${poem.customPoet || poet.name}`;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); } catch { /* noop */ }
-    ta.remove();
-  }
-  toast('📋 Copied — paste it anywhere');
-}
-
-/* ---------------- Reel Player ---------------- */
-const REEL_ANIMS = [
-  { id: 'fade', label: 'Fade' },
-  { id: 'rise', label: 'Rise' },
-  { id: 'slide', label: 'Slide' },
-];
-
-/* Scene picker ke category filters — teeno scene grids (ReelPlayer, Editor, Create) yahi istemal karte hain */
-const SCENE_CATS = [
-  { id: 'all', label: 'All' },
-  { id: 'classic', label: 'Classic' },
-  { id: 'girl', label: 'Girl' },
-  { id: 'boy', label: 'Boy' },
-  { id: 'couple', label: 'Couple' },
-  { id: 'neutral', label: 'Neutral' },
-];
-
-/* Shared scene picker: upar category chips, neeche filtered thumbnails.
-   Har grid apna button markup renderItem se deta hai taake class/onClick bilkul waisa hi rahe jaisa pehle tha. */
-function ScenePicker({ selectedId, onPick, listClassName, listStyle, leading = null, trailing = null, renderItem }) {
-  const [cat, setCat] = useState('all');
-  const list = cat === 'all' ? SCENES : SCENES.filter(s => s.cat === cat);
-  return (
-    <>
-      <div className="chips" style={{ marginBottom: 8 }}>
-        {SCENE_CATS.map(c => (
-          <button key={c.id} type="button" className={'chip' + (cat === c.id ? ' on' : '')} onClick={() => setCat(c.id)}>{c.label}</button>
-        ))}
-      </div>
-      <div className={listClassName} style={listStyle}>
-        {leading}
-        {list.map(s => renderItem(s, s.id === selectedId, onPick))}
-        {trailing}
-      </div>
-    </>
-  );
-}
-
-/* Apni photo par reel banane ke templates — preview aur MP4 export dono yahi layout rakhte hain */
-const PHOTO_TPLS = [
-  { id: 'full', label: 'Full Photo' },
-  { id: 'framed', label: 'Framed' },
-  { id: 'split', label: 'Split' },
-];
-
-function ReelPlayer({ poem, scene, onClose, toast, anim = 'rise', onAnimChange, lang }) {
-  const lines = linesOf(poem);
-  const sec = secondaryOf(poem, lang);
-  const [shown, setShown] = useState(0);
-  const [playing, setPlaying] = useState(true);
-  const [sc, setSc] = useState(scene);
-  const hasAudio = !!poem.audio;
-  const [voice, setVoice] = useState(hasAudio);
-  const [pace, setPace] = useState(2100);
-  const [exporting, setExporting] = useState(0);
-  const [expQ, setExpQ] = useState(() => { try { return localStorage.getItem('dailypoem_export_q') || '720'; } catch { return '720'; } });
-  const [wm, setWm] = useState(() => { try { return localStorage.getItem('dailypoem_export_wm') !== '0'; } catch { return true; } });
-  const audioRef = useRef(null);
-  const cancelRef = useRef(false);
-  /* Apni photo wala background — photo sirf phone par rehti hai, kahin upload nahi hoti */
-  const [photo, setPhoto] = useState(null);
-  const [bgMode, setBgMode] = useState('scene'); // 'scene' | 'photo'
-  const [tpl, setTpl] = useState('full');
-  const [dark, setDark] = useState(35);
-  const photoRef = useRef(null);
-  const poet = poetOf(poem.poet);
-
-  useEffect(() => { setSc(scene); }, [scene]);
-
-  // bundled audio (English poems): pace the lines to the recording
-  useEffect(() => {
-    if (!hasAudio) return;
-    const el = audioRef.current;
-    if (!el) return;
-    const onMeta = () => {
-      if (el.duration && isFinite(el.duration)) {
-        const per = (el.duration * 1000) / lines.length;
-        setPace(Math.min(5200, Math.max(2000, per)));
-      }
-    };
-    el.addEventListener('loadedmetadata', onMeta);
-    return () => el.removeEventListener('loadedmetadata', onMeta);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasAudio]);
-
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (voice && playing) { el.play().catch(() => {}); } else { el.pause(); }
-  }, [voice, playing, hasAudio]);
-
-  // line progression
-  useEffect(() => {
-    if (!playing) return;
-    if (shown >= lines.length) { setPlaying(false); return; }
-    const t = setTimeout(() => setShown(s => s + 1), shown === 0 ? 500 : pace);
-    return () => clearTimeout(t);
-  }, [playing, shown, lines.length, pace]);
-
-  // device-voice fallback (custom poems / Urdu where a voice exists)
-  useEffect(() => {
-    if (hasAudio || !voice || shown === 0 || shown > lines.length) return;
-    const text = poem.lang === 'ur' ? (poem.roman && poem.roman[shown - 1]) || lines[shown - 1] : lines[shown - 1];
-    speak(text, poem.lang);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shown, voice, hasAudio]);
-
-  useEffect(() => () => { stopSpeak(); if (audioRef.current) audioRef.current.pause(); }, []);
-
-  const toggleVoice = () => {
-    if (voice) { setVoice(false); stopSpeak(); return; }
-    if (!hasAudio && !synthHasVoice(poem.lang)) {
-      toast(poem.lang === 'ur'
-        ? 'Urdu voice is not available on this device yet'
-        : 'Voice is not available on this device');
-      return;
-    }
-    setVoice(true);
-  };
-
-  const restart = () => {
-    setShown(0); setPlaying(true);
-    if (audioRef.current) { audioRef.current.currentTime = 0; if (voice) audioRef.current.play().catch(() => {}); }
-  };
-
-  const pickQ = q => { setExpQ(q); try { localStorage.setItem('dailypoem_export_q', q); } catch { /* noop */ } };
-  const toggleWm = () => setWm(w => { const n = !w; try { localStorage.setItem('dailypoem_export_wm', n ? '1' : '0'); } catch { /* noop */ } return n; });
-
-  const onPickPhoto = e => {
-    const f = e.target.files && e.target.files[0];
-    if (!f) return;
-    const url = URL.createObjectURL(f);
-    const im = new Image();
-    im.onload = () => {
-      try {
-        const MAX = 1440;
-        const s = Math.min(1, MAX / Math.max(im.naturalWidth, im.naturalHeight));
-        const c = document.createElement('canvas');
-        c.width = Math.round(im.naturalWidth * s);
-        c.height = Math.round(im.naturalHeight * s);
-        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
-        setPhoto(c.toDataURL('image/jpeg', 0.86));
-        setBgMode('photo');
-        toast('Photo added — it stays on your device');
-      } catch { toast('That photo could not be loaded'); }
-      URL.revokeObjectURL(url);
-    };
-    im.onerror = () => { URL.revokeObjectURL(url); toast('That photo could not be loaded'); };
-    im.src = url;
-    e.target.value = '';
-  };
-
-  const startExport = async () => {
-    if (exporting) return;
-    cancelRef.current = false;
-    setPlaying(false);
-    setExporting(1);
-    await exportReelVideo(poem, sc, toast, setExporting, {
-      height: expQ === '1080' ? 1920 : 1280, watermark: wm, cancelRef,
-      photo: bgMode === 'photo' && photo ? { dataUrl: photo, template: tpl, darkness: dark / 100 } : null,
-    });
-    setExporting(0);
-  };
-
-  return (
-    <div className="reel">
-      {bgMode === 'photo' && photo ? (
-        tpl === 'full' ? (
-          <>
-            <div className="reel-bg"><img src={photo} alt="" /></div>
-            <div className="reel-shade" />
-            <div className="reel-darklayer" style={{ opacity: (dark / 100 * 0.85).toFixed(2) }} />
-          </>
-        ) : tpl === 'framed' ? (
-          <div className="reel-tpl">
-            <div className="tpl-back" style={{ backgroundImage: `url("${photo}")`, filter: `blur(16px) brightness(${(0.62 - (dark / 100) * 0.3).toFixed(2)})` }} />
-            <div className="tpl-frame"><img src={photo} alt="" /></div>
-            <div className="tpl-shadeb" />
-          </div>
-        ) : (
-          <div className="reel-tpl">
-            <div className="tpl-top"><img src={photo} alt="" /><span style={{ background: `rgba(0,0,0,${(dark / 100 * 0.5).toFixed(2)})` }} /></div>
-            <div className="tpl-panel" />
-          </div>
-        )
-      ) : (
-        <>
-          <div className="reel-bg"><img src={sc.img} alt="" /></div>
-          <div className="reel-shade" />
-        </>
-      )}
-      {hasAudio && <audio ref={audioRef} src={poem.audio} preload="auto" />}
-      <div className="reel-top">
-        <span className="reel-brand">✦ DailyPoem Reel</span>
-        <button className="reel-close" onClick={onClose} aria-label="Close">✕</button>
-      </div>
-      <div className={'reel-mid' + (bgMode === 'photo' && photo && tpl !== 'full' ? ' low' : '')}>
-        {lines.map((ln, i) => (
-          <div key={i} className={`reel-line ${poem.lang === 'ur' ? 'ur' : 'en'}${!sec && poem.lang === 'ur' ? ' big' : ''} anim-${anim} ${i < shown ? 'show' : ''}`}>{ln}</div>
-        ))}
-        {sec && (
-          <div className={`reel-line rm${sec.kind === 'hindi' ? ' hindi' : ''} ${shown >= lines.length ? 'show' : ''}`}>{sec.lines.join(' · ')}</div>
-        )}
-      </div>
-      <div className="reel-poet">— {poem.customPoet || poet.name}</div>
-      <div className="progress"><i style={{ width: `${(shown / lines.length) * 100}%` }} /></div>
-      {exporting > 0 && (
-        <div className="reel-export">
-          <div>Rendering video… {exporting}%</div>
-          <div className="reel-export-bar"><span style={{ width: exporting + '%' }} /></div>
-          <small>Keep the app open while it renders</small>
-          <div style={{ marginTop: 10 }}>
-            <button className="btn" onClick={() => { cancelRef.current = true; }}>✕ Cancel export</button>
-          </div>
-        </div>
-      )}
-      <div className="reel-controls">
-        {shown >= lines.length
-          ? <button className="btn" onClick={restart}>↺ Replay</button>
-          : <button className="btn" onClick={() => setPlaying(p => !p)}>{playing ? '⏸ Pause' : '▶ Play'}</button>}
-        <button className="btn" onClick={toggleVoice}>{voice ? '🔊 Voice On' : '🔇 Voice'}</button>
-        <button className="btn" onClick={() => sharePoem(poem, sc, toast)}>📤 Share</button>
-        <button className="btn" onClick={startExport}>🎬 Video</button>
-      </div>
-      {exporting === 0 && (
-        <div className="reel-opts">
-          <div className="reel-opts-row">
-            <span className="reel-opts-label">Animation</span>
-            {REEL_ANIMS.map(a => (
-              <button key={a.id} className={'reel-chip' + (anim === a.id ? ' on' : '')} onClick={() => onAnimChange && onAnimChange(a.id)}>{a.label}</button>
-            ))}
-          </div>
-          <ScenePicker
-            selectedId={bgMode === 'scene' ? sc.id : null}
-            onPick={(s) => { setSc(s); setBgMode('scene'); }}
-            listClassName="reel-opts-row"
-            leading={<span className="reel-opts-label">Scene</span>}
-            trailing={(
-              <>
-                <button className={'reel-chip' + (bgMode === 'photo' ? ' on' : '')}
-                  onClick={() => { if (photo) setBgMode('photo'); else if (photoRef.current) photoRef.current.click(); }}>
-                  {photo && <img className="thumb" src={photo} alt="" />}📷 My Photo
-                </button>
-                <input ref={photoRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={onPickPhoto} />
-              </>
-            )}
-            renderItem={(s, isOn, pick) => (
-              <button key={s.id} className={'reel-scene' + (isOn ? ' on' : '')} onClick={() => pick(s)} title={s.label} aria-label={s.label}><img src={s.img} alt="" /></button>
-            )}
-          />
-          {bgMode === 'photo' && photo && (
-            <>
-              <div className="reel-opts-row">
-                <span className="reel-opts-label">Template</span>
-                {PHOTO_TPLS.map(t => (
-                  <button key={t.id} className={'reel-chip' + (tpl === t.id ? ' on' : '')} onClick={() => setTpl(t.id)}>{t.label}</button>
-                ))}
-                <button className="reel-chip" onClick={() => { if (photoRef.current) photoRef.current.click(); }}>↺ Change</button>
-                <button className="reel-chip" onClick={() => { setPhoto(null); setBgMode('scene'); }}>✕ Remove</button>
-              </div>
-              <div className="reel-opts-row">
-                <span className="reel-opts-label">Darkness</span>
-                <input className="reel-range" type="range" min="0" max="80" step="1" value={dark}
-                  onChange={e => setDark(Number(e.target.value))} aria-label="Photo darkness" />
-                <span className="reel-photonote">🔒 Your photo stays on your device</span>
-              </div>
-            </>
-          )}
-          <div className="reel-opts-row">
-            <span className="reel-opts-label">Export</span>
-            <button className={'reel-chip' + (expQ === '720' ? ' on' : '')} onClick={() => pickQ('720')}>720p</button>
-            <button className={'reel-chip' + (expQ === '1080' ? ' on' : '')} onClick={() => pickQ('1080')}>1080p</button>
-            <button className={'reel-chip' + (wm ? ' on' : '')} onClick={toggleWm}>✦ Watermark</button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /* ---------------- Poem card ---------------- */
 function PoemCard({ poem, isFav, onFav, onReel, toast, lang }) {
   const poet = poetOf(poem.poet);
@@ -1006,17 +223,120 @@ function loadLN() {
   if (!_lnPromise) _lnPromise = import('@capacitor/local-notifications').then(m => m.LocalNotifications).catch(() => null);
   return _lnPromise;
 }
+/* Notification content ke liye taaza data ka module mirror — App component
+   apne poems/novels state ko yahan sync karta hai (poem-shared ke
+   DISPLAY_LANG mirror wale andaaz mein), taake module-level schedulers
+   hamesha maujooda (cache/remote) data se notification bodies banayein. */
+let NOTIF_POEMS = POEMS;
+let NOTIF_NOVELS = NOVELS_FALLBACK.novels;
+function setNotifData(poems, novels) {
+  if (Array.isArray(poems) && poems.length) NOTIF_POEMS = poems;
+  if (Array.isArray(novels) && novels.length) NOTIF_NOVELS = novels;
+}
+/* Kisi bhi date ka Poem of the Day — poemOfTheDay wala hi formula, magar date
+   di ja sakti hai (aane wale dinon ki notifications pehle se banani hoti hain) */
+function poemForDate(list, date) {
+  if (!Array.isArray(list) || !list.length || !date) return null;
+  const dayIndex = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  return list[dayIndex % list.length] || null;
+}
+/* Daily poem notification ki body: us din ke poem ki pehli line + shayar ka naam */
+function poemAlertBody(poem) {
+  if (!poem) return '';
+  const lines = poem.lang === 'ur' ? poem.urdu : poem.lines;
+  const first = Array.isArray(lines) && lines.length ? String(lines[0]).trim() : '';
+  if (!first) return '';
+  const poet = poem.customPoet || (poem.poet ? poetOf(poem.poet).name : '');
+  return poet ? first + ' — ' + poet : first;
+}
+/* Aane wale POEM_ALERT_DAYS dinon ki 9:00 AM notifications — har din ki body
+   USI din ke poem se banti hai. Repeating notification ki body roz nahi badal
+   sakti, is liye har din ke liye alag one-shot schedule hota hai; app start
+   par rescheduleAlerts inhein taaza data se dobara bana deta hai. */
+function buildPoemAlerts(nowMs, list) {
+  const out = [];
+  for (let i = 0; i < POEM_ALERT_DAYS; i++) {
+    const at = new Date(nowMs);
+    at.setHours(9, 0, 0, 0);
+    at.setDate(at.getDate() + i);
+    if (at.getTime() <= nowMs + 60000) continue;
+    const body = poemAlertBody(poemForDate(list, at));
+    if (!body) continue;
+    out.push({ id: POEM_ALERT_ID + i, title: 'DailyPoem', body, at: at.getTime(), extra: { tab: 'home' } });
+  }
+  return out;
+}
+/* Episode notification ki body: episode ka title + novel ka naam */
+function epAlertBody(nv, ep) {
+  if (!nv || !ep) return '';
+  const t = ep.title || ep.urduTitle || '';
+  if (!t) return '';
+  return '\u201C' + t + '\u201D — ' + (nv.title || 'DailyPoem') + (ep.n ? ' · Episode ' + ep.n : '');
+}
+/* Aane wale EP_ALERT_DAYS dinon mein, jin dinon ki 8:00 PM se pehle ke
+   24 ghante mein koi episode publish hota hai, un dinon ki notification —
+   body mein usi episode ka title. Koi release na ho to khali list. */
+function buildEpAlerts(nowMs, novels) {
+  const out = [];
+  for (let i = 0; i < EP_ALERT_DAYS; i++) {
+    const at = new Date(nowMs);
+    at.setHours(20, 0, 0, 0);
+    at.setDate(at.getDate() + i);
+    const t = at.getTime();
+    if (t <= nowMs + 60000) continue;
+    let best = null;
+    for (const nv of novels || []) {
+      for (const ep of nv.episodes || []) {
+        const ms = epPublishMs(ep);
+        if (ms > t - 86400000 && ms <= t && (!best || ms > best.ms)) best = { nv, ep, ms };
+      }
+    }
+    if (!best) continue;
+    const body = epAlertBody(best.nv, best.ep);
+    if (body) out.push({ id: EP_ALERT_BASE_ID + i, title: 'DailyPoem — New Episode', body, at: t, extra: { tab: 'novel' } });
+  }
+  return out;
+}
+/* Ek alert kind ke saare notification ids — off/reschedule par sab cancel hote hain */
+function alertIds(kind) {
+  const ids = [];
+  if (kind === 'ep') {
+    ids.push(EP_ALERT_ID);
+    for (let i = 0; i < EP_ALERT_DAYS; i++) ids.push(EP_ALERT_BASE_ID + i);
+  } else {
+    for (let i = 0; i < POEM_ALERT_DAYS; i++) ids.push(POEM_ALERT_ID + i);
+  }
+  return ids;
+}
+async function cancelAlerts(LN, kind) {
+  try { await LN.cancel({ notifications: alertIds(kind).map(id => ({ id })) }); } catch { /* noop */ }
+}
 /* Episode alert schedule — Novel tab aur Settings dono yahi istemal karte hain,
-   taake ek hi notification (id 8001) aur ek hi pref key (dailypoem_ep_alerts) rahe. */
+   taake ek hi pref key (dailypoem_ep_alerts) rahe. Aane wale dinon mein koi
+   episode release ho raha ho to har release-din ki 8:00 PM notification us
+   episode ke title ke saath one-shot schedule hoti hai; koi release nazar na
+   aaye to purana roz-wala generic alert (id 8001) hi barkarar rehta hai. */
 async function scheduleEpAlert(LN) {
+  await cancelAlerts(LN, 'ep');
+  const list = buildEpAlerts(Date.now(), NOTIF_NOVELS);
+  if (!list.length) {
+    await LN.schedule({
+      notifications: [{
+        id: EP_ALERT_ID,
+        title: 'DailyPoem — New Episode',
+        body: 'A new episode is live — tap to read.',
+        schedule: { every: 'day', on: { hour: 20, minute: 0 } },
+        extra: { tab: 'novel' },
+      }],
+    });
+    return;
+  }
   await LN.schedule({
-    notifications: [{
-      id: EP_ALERT_ID,
-      title: 'DailyPoem — New Episode',
-      body: 'A new episode is live — tap to read.',
-      schedule: { every: 'day', on: { hour: 20, minute: 0 } },
-      extra: { tab: 'novel' },
-    }],
+    notifications: list.map(a => ({
+      id: a.id, title: a.title, body: a.body,
+      schedule: { at: new Date(a.at), allowWhileIdle: true },
+      extra: a.extra,
+    })),
   });
 }
 /* ---------- Notifications: shared pref + toggle system ----------
@@ -1027,6 +347,9 @@ async function scheduleEpAlert(LN) {
    magar state 'blocked' save hota hai aur warning line dikhti hai. */
 const EP_ALERT_ID = 8001;
 const POEM_ALERT_ID = 8002;
+const POEM_ALERT_DAYS = 7;
+const EP_ALERT_DAYS = 14;
+const EP_ALERT_BASE_ID = 8100;
 const NOTIF_BLOCKED_MSG = 'Notifications are blocked for DailyPoem — allow them in your phone Settings › Apps › DailyPoem › Notifications';
 const ALERT_DEFS = {
   ep: { pref: 'dailypoem_ep_alerts', id: EP_ALERT_ID },
@@ -1046,15 +369,20 @@ function readAlertPref(key) {
 function writeAlertPref(key, on, state) {
   try { localStorage.setItem(key, JSON.stringify({ on: !!on, state })); } catch { /* noop */ }
 }
+/* Daily poem alert: har din 9:00 AM — body mein US din ke Poem of the Day ki
+   pehli line aur shayar ka naam (generic 'waiting' wali body khatam). Har din
+   ke liye alag one-shot (buildPoemAlerts), purani repeating notification
+   pehle cancel hoti hai taake duplicate na aaye. */
 async function schedulePoemAlert(LN) {
+  await cancelAlerts(LN, 'poem');
+  const list = buildPoemAlerts(Date.now(), NOTIF_POEMS);
+  if (!list.length) return;
   await LN.schedule({
-    notifications: [{
-      id: POEM_ALERT_ID,
-      title: 'DailyPoem',
-      body: 'Your Poem of the Day is waiting ✦',
-      schedule: { every: 'day', on: { hour: 9, minute: 0 } },
-      extra: { tab: 'home' },
-    }],
+    notifications: list.map(a => ({
+      id: a.id, title: a.title, body: a.body,
+      schedule: { at: new Date(a.at), allowWhileIdle: true },
+      extra: a.extra,
+    })),
   });
 }
 async function scheduleAlert(LN, kind) {
@@ -1067,7 +395,7 @@ async function setAlert(kind, on) {
   if (!on) {
     writeAlertPref(def.pref, false, 'off');
     const LN = await loadLN();
-    if (LN) { try { await LN.cancel({ notifications: [{ id: def.id }] }); } catch { /* noop */ } }
+    if (LN) await cancelAlerts(LN, kind);
     return { on: false, state: 'off' };
   }
   writeAlertPref(def.pref, true, 'on'); // optimistic — switch pehle on, baqi baad mein
@@ -1089,13 +417,15 @@ async function rescheduleAlerts() {
   const LN = await loadLN();
   if (!LN) return;
   try {
-    const pending = await LN.getPending();
-    const ids = new Set((((pending && pending.notifications) || [])).map(n => n.id));
     for (const kind of Object.keys(ALERT_DEFS)) {
       const def = ALERT_DEFS[kind];
       const p = readAlertPref(def.pref);
-      if (p.on && p.state !== 'blocked' && !ids.has(def.id)) {
+      if (p.on && p.state !== 'blocked') {
         const perm = await LN.checkPermissions();
+        /* Schedulers pehle apni purani notifications cancel karke taaza
+           one-shots lagate hain — is liye har app start par bodies maujooda
+           data se dobara ban jati hain (aaj ke poem ki pehli line waghera),
+           aur one-shot window aage barhta rehta hai. */
         if (perm && perm.display === 'granted') await scheduleAlert(LN, kind);
       }
     }
@@ -1204,6 +534,9 @@ const backHandlers = new Map();
 function registerBack(id, priority, fn) { backHandlers.set(id, { priority, fn }); }
 function unregisterBack(id) { backHandlers.delete(id); }
 function runBack() {
+  /* Back press ka waqt note kar lo — ads guard (ads.js) isi key ko parh kar
+     back navigation ke foran baad interstitial nahi dikhata. */
+  try { localStorage.setItem('dailypoem_last_back_press', String(Date.now())); } catch { /* noop */ }
   let best = null;
   for (const h of backHandlers.values()) if (!best || h.priority > best.priority) best = h;
   if (best) { best.fn(); return true; }
@@ -1526,963 +859,6 @@ const CAT_ART = {
   sufi: { img: 'scenes/mehfil.jpg', tint: 'rgba(48,30,10,.55)' },
   attitude: { img: null, tint: null },
 };
-
-/* ---------------- Photo Shayari Editor ---------------- */
-const PHOTO_COLORS = [
-  { id: 'maroon', name: 'Maroon', from: '#3d0f16', to: '#170608', css: 'linear-gradient(160deg,#3d0f16,#170608)' },
-  { id: 'emerald', name: 'Emerald', from: '#0d2b21', to: '#04120d', css: 'linear-gradient(160deg,#0d2b21,#04120d)' },
-  { id: 'royal', name: 'Royal', from: '#12294d', to: '#050d1d', css: 'linear-gradient(160deg,#12294d,#050d1d)' },
-  { id: 'charcoal', name: 'Charcoal', from: '#262626', to: '#090909', css: 'linear-gradient(160deg,#262626,#090909)' },
-  { id: 'sunset', name: 'Sunset', from: '#5c2a10', to: '#1d0d04', css: 'linear-gradient(160deg,#5c2a10,#1d0d04)' },
-  { id: 'plum', name: 'Plum', from: '#351840', to: '#12061a', css: 'linear-gradient(160deg,#351840,#12061a)' },
-  { id: 'paper', name: 'Paper', from: '#f7f0de', to: '#e7d9b8', css: 'linear-gradient(160deg,#f7f0de,#e7d9b8)', light: true },
-];
-const TEXT_COLORS = [
-  { id: 'cream', hex: '#f3ead8', name: 'Cream' },
-  { id: 'gold', hex: '#f0c95c', name: 'Gold' },
-  { id: 'white', hex: '#ffffff', name: 'White' },
-  { id: 'ink', hex: '#2a1f10', name: 'Ink' },
-];
-
-/* ================= Photo Studio Editor (v0.9) =================
-   Ek hi design state -> preview aur export dono. Layout ka hisaab shared
-   functions (edPoemLayout / edTextLayout) se hota hai taake jo screen par
-   dikhe, bilkul wahi export ho. */
-
-const ED_FONTS = [
-  { id: 'nastaliq', name: 'Urdu Nastaliq', stack: '"Noto Nastaliq Urdu", serif', urdu: true, step: 2.15, defSize: 64 },
-  { id: 'amiri', name: 'Urdu Naskh', stack: '"Amiri", serif', urdu: true, step: 1.95, defSize: 62 },
-  { id: 'playfair', name: 'Playfair', stack: '"Playfair Display", serif', step: 1.45, defSize: 56, weight: '600 ' },
-  { id: 'cormorant', name: 'Cormorant', stack: '"Cormorant Garamond", serif', step: 1.42, defSize: 60, weight: '600 ' },
-  { id: 'inter', name: 'Modern', stack: 'Inter, sans-serif', step: 1.45, defSize: 48, weight: '600 ' },
-  { id: 'hand', name: 'Handwritten', stack: '"Segoe Script", "Bradley Hand", cursive', step: 1.6, defSize: 54 },
-];
-const edFont = (id) => ED_FONTS.find(f => f.id === id) || ED_FONTS[0];
-
-const ED_GRADIENTS = [
-  { id: 'rain', name: 'Rain', from: '#182a44', to: '#060b16', css: 'linear-gradient(165deg,#182a44,#060b16)' },
-  { id: 'moon', name: 'Moon', from: '#232a4d', to: '#070814', css: 'linear-gradient(165deg,#232a4d,#070814)' },
-  { id: 'sunset', name: 'Sunset', from: '#71360f', to: '#1e0b02', css: 'linear-gradient(165deg,#71360f,#1e0b02)' },
-  { id: 'ocean', name: 'Ocean', from: '#0c3a4a', to: '#031319', css: 'linear-gradient(165deg,#0c3a4a,#031319)' },
-  { id: 'night', name: 'Night', from: '#1b1b28', to: '#050508', css: 'linear-gradient(165deg,#1b1b28,#050508)' },
-  { id: 'love', name: 'Love', from: '#5c1a2e', to: '#1a050c', css: 'linear-gradient(165deg,#5c1a2e,#1a050c)' },
-  { id: 'sadness', name: 'Sadness', from: '#2e3644', to: '#0a0d12', css: 'linear-gradient(165deg,#2e3644,#0a0d12)' },
-  { id: 'minimal', name: 'Minimal', from: '#f2ead6', to: '#ddcdaa', css: 'linear-gradient(165deg,#f2ead6,#ddcdaa)', light: true },
-  { id: 'islamic', name: 'Islamic', from: '#0e4030', to: '#03130c', css: 'linear-gradient(165deg,#0e4030,#03130c)' },
-  { id: 'mehfil', name: 'Mehfil Gold', from: '#3d2c10', to: '#110a02', css: 'linear-gradient(165deg,#3d2c10,#110a02)' },
-];
-const ED_COLORS = [
-  ...PHOTO_COLORS,
-  { id: 'ivory', name: 'Ivory', from: '#fbf7ec', to: '#eee2c4', css: 'linear-gradient(160deg,#fbf7ec,#eee2c4)', light: true },
-  { id: 'forest', name: 'Forest', from: '#14301c', to: '#050f08', css: 'linear-gradient(160deg,#14301c,#050f08)' },
-];
-const edColorOf = (d) => (d.bg.type === 'gradient'
-  ? (ED_GRADIENTS.find(g => g.id === d.bg.gradientId) || ED_GRADIENTS[9])
-  : (ED_COLORS.find(c => c.id === d.bg.colorId) || ED_COLORS[0]));
-
-const ED_RATIOS = [
-  { id: '1:1', label: 'Square · 1:1', w: 1080, h: 1080 },
-  { id: '4:5', label: 'Portrait · 4:5', w: 1080, h: 1350 },
-  { id: '9:16', label: 'Story · 9:16', w: 1080, h: 1920 },
-  { id: 'custom', label: 'Custom', w: 0, h: 0 },
-];
-const edClamp = (v, a, b) => Math.max(a, Math.min(b, v));
-function edDims(d) {
-  if (d.ratio === 'custom') return { w: edClamp(Math.round(d.customW || 1080), 600, 2160), h: edClamp(Math.round(d.customH || 1350), 600, 2160) };
-  return ED_RATIOS.find(r => r.id === d.ratio) || ED_RATIOS[1];
-}
-
-const ED_HAS_URDU = /[\u0600-\u06FF]/;
-let _edLid = 0;
-const edNewId = () => 'L' + (++_edLid) + Date.now().toString(36);
-
-function edPoemLayer() {
-  return { id: edNewId(), kind: 'poem', name: 'Poem', text: '', x: 0.5, y: 0.46, w: 0.88, size: 1, color: '#f3ead8', font: 'auto', align: 'center', opacity: 1, lineHeight: 1, letterSpacing: 0, bold: false, italic: false, shadow: true, shadowStr: 0.55, outline: false, outlineW: 2, chip: 'none', hidden: false, locked: false };
-}
-function edTextLayer(kind, text) {
-  return { id: edNewId(), kind, name: kind === 'name' ? 'Your name' : 'Text', text, x: 0.5, y: kind === 'name' ? 0.88 : 0.7, w: 0.8, size: kind === 'name' ? 34 : 44, color: '#f0c95c', font: 'playfair', align: 'center', opacity: 1, lineHeight: 1, letterSpacing: 0, bold: false, italic: false, shadow: true, shadowStr: 0.5, outline: false, outlineW: 2, chip: 'none', hidden: false, locked: false };
-}
-function edDefaultDesign() {
-  return {
-    ratio: '4:5', customW: 1080, customH: 1350,
-    bg: { type: 'color', colorId: 'maroon', sceneId: 'baarish', gradientId: 'mehfil', photoData: null, offX: 0.5, offY: 0.5, blur: 0, bright: 100, contrast: 100, sat: 100, opacity: 1, darkness: 55 },
-    poemId: '', useCustom: false, customText: '',
-    layers: [edPoemLayer()],
-    frame: 'thin', ornament: true, watermark: true,
-  };
-}
-
-/* Template = design par patch; sab kuch badalne ke baad bhi editable rehta hai */
-function edTplPatch(bgPatch, poemPatch, extra) {
-  return (d) => {
-    Object.assign(d.bg, bgPatch);
-    const pl = d.layers.find(l => l.kind === 'poem');
-    if (pl) Object.assign(pl, poemPatch);
-    if (extra) Object.assign(d, extra);
-  };
-}
-const ED_TEMPLATES = [
-  { id: 'romantic', name: 'Romantic', css: 'linear-gradient(160deg,#5c1a2e,#2a0d18)', apply: edTplPatch({ type: 'scene', sceneId: 'gulab', darkness: 58 }, { color: '#f3ead8', font: 'auto', y: 0.46, size: 1, chip: 'none' }, { frame: 'thin', ornament: true }) },
-  { id: 'sad', name: 'Sad', css: 'linear-gradient(160deg,#2e3644,#0a0d12)', apply: edTplPatch({ type: 'gradient', gradientId: 'sadness', darkness: 40 }, { color: '#e8ecf4', font: 'auto', y: 0.44, chip: 'none' }, { frame: 'none', ornament: false }) },
-  { id: 'love', name: 'Love', css: 'linear-gradient(160deg,#5c1a2e,#1a050c)', apply: edTplPatch({ type: 'gradient', gradientId: 'love', darkness: 42 }, { color: '#ffd9a0', font: 'auto', y: 0.46 }, { frame: 'double', ornament: true }) },
-  { id: 'broken', name: 'Broken Heart', css: 'linear-gradient(160deg,#182a44,#060b16)', apply: edTplPatch({ type: 'scene', sceneId: 'baarish', darkness: 72 }, { color: '#ffffff', font: 'auto', y: 0.42 }, { frame: 'none', ornament: false }) },
-  { id: 'attitude', name: 'Attitude', css: 'linear-gradient(160deg,#262626,#090909)', apply: edTplPatch({ type: 'color', colorId: 'charcoal', darkness: 30 }, { color: '#f0c95c', font: 'auto', y: 0.48, size: 1.08, chip: 'dark' }, { frame: 'thin', ornament: false }) },
-  { id: 'life', name: 'Life', css: 'linear-gradient(160deg,#232a4d,#070814)', apply: edTplPatch({ type: 'gradient', gradientId: 'moon', darkness: 44 }, { color: '#f3ead8', font: 'auto', y: 0.46 }, { frame: 'thin', ornament: true }) },
-  { id: 'motivation', name: 'Motivation', css: 'linear-gradient(160deg,#71360f,#1e0b02)', apply: edTplPatch({ type: 'gradient', gradientId: 'sunset', darkness: 46 }, { color: '#ffffff', font: 'auto', y: 0.46, size: 1.14 }, { frame: 'none', ornament: true }) },
-  { id: 'sufi', name: 'Sufi', css: 'linear-gradient(160deg,#3d2c10,#110a02)', apply: edTplPatch({ type: 'scene', sceneId: 'mehfil', darkness: 55 }, { color: '#f0c95c', font: 'nastaliq', y: 0.46 }, { frame: 'double', ornament: true }) },
-  { id: 'islamic', name: 'Islamic', css: 'linear-gradient(160deg,#0e4030,#03130c)', apply: edTplPatch({ type: 'gradient', gradientId: 'islamic', darkness: 40 }, { color: '#f3ead8', font: 'auto', y: 0.46 }, { frame: 'double', ornament: true }) },
-  { id: 'english', name: 'English Poetry', css: 'linear-gradient(160deg,#f2ead6,#ddcdaa)', apply: edTplPatch({ type: 'gradient', gradientId: 'minimal', darkness: 6 }, { color: '#2a1f10', font: 'playfair', y: 0.46, shadow: false }, { frame: 'thin', ornament: true }) },
-];
-
-function edPoemOf(design, poems) {
-  if (design.useCustom) {
-    const txt = design.customText || '';
-    const lines = txt.split('\n').map(s => s.trim()).filter(Boolean);
-    if (!lines.length) return null;
-    const isUr = ED_HAS_URDU.test(txt);
-    return { id: 'custom', lang: isUr ? 'ur' : 'en', urdu: isUr ? lines : undefined, lines: isUr ? undefined : lines, roman: [], poet: null, customPoet: '', title: '', _custom: true };
-  }
-  return poems.find(p => p.id === design.poemId) || poems[0] || null;
-}
-function edLayerFont(layer, poem) {
-  if (layer.font && layer.font !== 'auto') return edFont(layer.font);
-  return poem && poem.lang === 'ur' ? edFont('nastaliq') : edFont('playfair');
-}
-function edContrast(hex) {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
-  if (!m) return '#1c1503';
-  const n = parseInt(m[1], 16);
-  const lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-  return lum > 0.55 ? '#1c1503' : '#f3ead8';
-}
-
-/* ---------- shared layout (preview + export) ---------- */
-function edPoemLayout(design, poem, layer, W, H) {
-  const f = edLayerFont(layer, poem);
-  const maxW = Math.max(200, Math.round(layer.w * W) - 40);
-  const L = fitPoemText({
-    poem, maxW, availH: Math.round(H * 0.94), scale: layer.size,
-    fontStack: f.stack, baseFs: f.defSize, stepF: f.step * (layer.lineHeight || 1),
-    weight: layer.bold ? '700 ' : (f.weight || ''), italic: layer.italic && !f.urdu,
-    letterSpacing: f.urdu ? 0 : (layer.letterSpacing || 0),
-  });
-  const pad = layer.chip !== 'none' ? 16 : 0;
-  const ornH = design.ornament ? 46 : 0;
-  const poetH = poem._custom ? 0 : Math.round(L.fs * 1.0) + 16;
-  const totalH = pad * 2 + ornH + L.blockH + poetH;
-  const boxW = Math.round(layer.w * W);
-  let top = Math.round(layer.y * H - totalH / 2);
-  top = edClamp(top, 8, Math.max(8, H - 8 - totalH));
-  const left = edClamp(Math.round(layer.x * W - boxW / 2), 0, Math.max(0, W - boxW));
-  return { L, f, pad, ornH, poetH, totalH, boxW, top, left, textTop: top + pad + ornH, textLeft: left + pad, textW: boxW - pad * 2 };
-}
-function edTextLayout(layer, W, H) {
-  const f = edFont(layer.font === 'auto' ? 'playfair' : layer.font);
-  const isUrduText = ED_HAS_URDU.test(layer.text || '');
-  const fs = layer.size;
-  const ctx = measureCtx();
-  ctx.font = (layer.bold ? '700 ' : (f.weight || '')) + (layer.italic && !f.urdu ? 'italic ' : '') + fs + 'px ' + f.stack;
-  const fontStr = ctx.font;
-  const useLS = !f.urdu && !isUrduText && layer.letterSpacing;
-  if (useLS) { try { ctx.letterSpacing = layer.letterSpacing + 'px'; } catch { /* noop */ } }
-  const boxW = Math.round(layer.w * W);
-  const wrapped = wrapTextLines(ctx, (layer.text || '').split('\n'), Math.max(80, boxW - 32));
-  if (useLS) { try { ctx.letterSpacing = '0px'; } catch { /* noop */ } }
-  const step = fs * f.step * (layer.lineHeight || 1);
-  const blockH = Math.max(step, wrapped.lines.length * step);
-  const pad = layer.chip !== 'none' ? 14 : 0;
-  const totalH = blockH + pad * 2;
-  let top = Math.round(layer.y * H - totalH / 2);
-  top = edClamp(top, 6, Math.max(6, H - 6 - totalH));
-  const left = edClamp(Math.round(layer.x * W - boxW / 2), 0, Math.max(0, W - boxW));
-  return { lines: wrapped.lines, fs, step, blockH, totalH, pad, top, left, boxW, textTop: top + pad, textLeft: left + pad, font: fontStr, f, isUrduText };
-}
-
-/* ---------- canvas rendering ---------- */
-function edLoadImg(src) {
-  return new Promise((res) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = src; });
-}
-function edCoverRect(img, W, H, offX, offY, bleed) {
-  const W2 = W + bleed * 2, H2 = H + bleed * 2;
-  const s = Math.max(W2 / img.naturalWidth, H2 / img.naturalHeight);
-  const w = img.naturalWidth * s, h = img.naturalHeight * s;
-  return { x: -bleed + (W2 - w) * offX, y: -bleed + (H2 - h) * offY, w, h };
-}
-function edRoundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-function edChipDraw(ctx, left, top, boxW, totalH, chip) {
-  if (chip === 'dark') { ctx.fillStyle = 'rgba(8,6,5,.48)'; edRoundRect(ctx, left, top, boxW, totalH, 18); ctx.fill(); }
-  else if (chip === 'gold') { const g = ctx.createLinearGradient(left, top, left + boxW, top + totalH); g.addColorStop(0, 'rgba(212,175,55,.92)'); g.addColorStop(1, 'rgba(160,120,30,.92)'); ctx.fillStyle = g; edRoundRect(ctx, left, top, boxW, totalH, 18); ctx.fill(); }
-}
-function edTextStyle(ctx, layer, fs) {
-  if (layer.shadow) {
-    ctx.shadowColor = 'rgba(0,0,0,' + (layer.shadowStr || 0.5).toFixed(2) + ')';
-    ctx.shadowBlur = Math.max(4, fs * 0.32);
-    ctx.shadowOffsetY = Math.max(1, fs * 0.05);
-  }
-}
-function edClearShadow(ctx) { ctx.shadowColor = 'rgba(0,0,0,0)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0; }
-function edFillLine(ctx, ln, x, y, layer) {
-  if (layer.outline) {
-    ctx.save();
-    ctx.lineWidth = Math.max(1, (layer.outlineW || 2)) * 1.6;
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = edContrast(layer.color);
-    ctx.strokeText(ln, x, y);
-    ctx.restore();
-  }
-  ctx.fillText(ln, x, y);
-}
-function edAlignX(align, left, w) { return align === 'left' ? left : align === 'right' ? left + w : left + w / 2; }
-
-async function edDrawBg(ctx, design, W, H) {
-  const bg = design.bg;
-  let img = null;
-  if (bg.type === 'photo' && bg.photoData) img = await edLoadImg(bg.photoData);
-  else if (bg.type === 'scene') { const sc = SCENES.find(x => x.id === bg.sceneId) || SCENES[0]; img = await edLoadImg(sc.img); }
-  if (img && img.naturalWidth) {
-    const bleed = bg.blur ? Math.ceil(bg.blur * 2.2) : 0;
-    const r = edCoverRect(img, W, H, bg.offX, bg.offY, bleed);
-    ctx.save();
-    const filt = 'blur(' + (bg.blur || 0) + 'px) brightness(' + (bg.bright || 100) + '%) contrast(' + (bg.contrast || 100) + '%) saturate(' + (bg.sat || 100) + '%)';
-    try { ctx.filter = filt; } catch { /* purani WebView */ }
-    ctx.globalAlpha = bg.opacity == null ? 1 : bg.opacity;
-    ctx.drawImage(img, r.x, r.y, r.w, r.h);
-    ctx.restore();
-    if ((bg.opacity == null ? 1 : bg.opacity) < 1) {
-      const e = edColorOf({ bg: { type: 'color', colorId: 'charcoal' } });
-      ctx.fillStyle = e.to; ctx.globalAlpha = 1 - (bg.opacity == null ? 1 : bg.opacity); ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
-    }
-  } else {
-    const e = edColorOf(design);
-    const g = ctx.createLinearGradient(0, 0, W, H);
-    g.addColorStop(0, e.from); g.addColorStop(1, e.to);
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  }
-  const dark = (bg.darkness || 0) / 100;
-  if (dark > 0) { ctx.fillStyle = 'rgba(0,0,0,' + (dark * 0.75).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H); }
-  const vg = ctx.createLinearGradient(0, H * 0.45, 0, H);
-  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.30)');
-  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
-}
-function edDrawFrame(ctx, design, W, H, lightBg) {
-  if (design.frame === 'none') return;
-  const col = lightBg ? 'rgba(138,106,24,.55)' : 'rgba(212,175,55,.5)';
-  ctx.strokeStyle = col; ctx.lineWidth = 3;
-  ctx.strokeRect(30, 30, W - 60, H - 60);
-  if (design.frame === 'double') { ctx.lineWidth = 1.6; ctx.strokeRect(44, 44, W - 88, H - 88); }
-}
-function edDrawPoemLayer(ctx, design, poem, layer, W, H, goldInk) {
-  const lay = edPoemLayout(design, poem, layer, W, H);
-  const { L } = lay;
-  ctx.save();
-  ctx.globalAlpha = layer.opacity;
-  edChipDraw(ctx, lay.left, lay.top, lay.boxW, lay.totalH, layer.chip);
-  let y = lay.top + lay.pad;
-  if (design.ornament) {
-    const cy = y + 20;
-    ctx.strokeStyle = goldInk; ctx.globalAlpha = layer.opacity * 0.85; ctx.lineWidth = 1.6;
-    const cxm = lay.left + lay.boxW / 2;
-    ctx.beginPath(); ctx.moveTo(cxm - 92, cy); ctx.lineTo(cxm - 20, cy); ctx.moveTo(cxm + 20, cy); ctx.lineTo(cxm + 92, cy); ctx.stroke();
-    ctx.fillStyle = goldInk; ctx.font = '26px Inter, sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText('✦', cxm, cy + 9);
-    ctx.globalAlpha = layer.opacity;
-    y += lay.ornH;
-  }
-  const cx = edAlignX(layer.align, lay.textLeft, lay.textW);
-  ctx.textAlign = layer.align;
-  if (L.hasTitle) {
-    ctx.fillStyle = goldInk;
-    ctx.font = 'italic 600 ' + Math.round(L.fs * 0.74) + 'px "Playfair Display", serif';
-    ctx.fillText(poem.title, cx, y + L.fs * 0.98);
-    y += L.titleH;
-  }
-  edTextStyle(ctx, layer, L.fs);
-  ctx.fillStyle = layer.color;
-  ctx.font = L.fontMain;
-  L.lines.forEach((ln, i) => edFillLine(ctx, ln, cx, y + L.step * 0.72 + i * L.step, layer));
-  y += L.lines.length * L.step;
-  if (L.roman.length) {
-    ctx.font = L.fontRoman;
-    ctx.globalAlpha = layer.opacity * 0.88;
-    L.roman.forEach((ln, i) => ctx.fillText(ln, cx, y + 14 + L.rStep * 0.72 + i * L.rStep));
-    ctx.globalAlpha = layer.opacity;
-  }
-  edClearShadow(ctx);
-  if (!poem._custom) {
-    ctx.fillStyle = goldInk;
-    ctx.font = '600 ' + Math.round(L.fs * 0.58) + 'px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('— ' + (poem.customPoet || poetOf(poem.poet).name) + ' —', lay.left + lay.boxW / 2, lay.textTop + L.blockH + Math.round(L.fs * 0.72));
-  }
-  ctx.restore();
-}
-function edDrawTextLayer(ctx, layer, W, H) {
-  const lay = edTextLayout(layer, W, H);
-  ctx.save();
-  ctx.globalAlpha = layer.opacity;
-  edChipDraw(ctx, lay.left, lay.top, lay.boxW, lay.totalH, layer.chip);
-  const cx = edAlignX(layer.align, lay.textLeft, lay.boxW - lay.pad * 2);
-  ctx.textAlign = layer.align;
-  edTextStyle(ctx, layer, lay.fs);
-  ctx.fillStyle = layer.color;
-  ctx.font = lay.font;
-  lay.lines.forEach((ln, i) => edFillLine(ctx, ln, cx, lay.textTop + lay.step * 0.72 + i * lay.step, layer));
-  edClearShadow(ctx);
-  ctx.restore();
-}
-async function edRenderCanvas(design, poems) {
-  const { w: W, h: H } = edDims(design);
-  const canvas = document.createElement('canvas');
-  canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext('2d');
-  await edDrawBg(ctx, design, W, H);
-  try {
-    await Promise.all([
-      document.fonts.load('64px "Noto Nastaliq Urdu"'),
-      document.fonts.load('62px "Amiri"'),
-      document.fonts.load('600 56px "Playfair Display"'),
-      document.fonts.load('italic 30px "Cormorant Garamond"'),
-      document.fonts.load('600 40px Inter'),
-    ]);
-  } catch { /* fonts optional */ }
-  const entry = edColorOf(design);
-  const lightBg = !!entry.light && design.bg.type !== 'photo' && design.bg.type !== 'scene';
-  const goldInk = lightBg ? '#8a6a18' : '#d4af37';
-  edDrawFrame(ctx, design, W, H, lightBg);
-  const poem = edPoemOf(design, poems);
-  for (const layer of design.layers) {
-    if (layer.hidden) continue;
-    if (layer.kind === 'poem') { if (poem) edDrawPoemLayer(ctx, design, poem, layer, W, H, goldInk); }
-    else edDrawTextLayer(ctx, layer, W, H);
-  }
-  if (design.watermark) {
-    ctx.save();
-    ctx.globalAlpha = 0.55;
-    ctx.fillStyle = lightBg ? '#5c4a1c' : '#f3ead8';
-    ctx.font = '600 25px Inter, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText('✦ DailyPoem', W - 42, H - 34);
-    ctx.restore();
-  }
-  return canvas;
-}
-function edSaveCanvas(canvas, mime, filename, toast) {
-  if (Capacitor.isNativePlatform()) {
-    const data = canvas.toDataURL(mime, 0.92).split(',')[1];
-    return Filesystem.writeFile({ path: filename, data, directory: Directory.Cache })
-      .then(({ uri }) => Share.share({ title: 'DailyPoem', files: [uri] }))
-      .then(() => toast('Ready — saved, pick where to send it'))
-      .catch((e) => { if (e && /cancel/i.test(e.message || '')) return; toast('Could not save the image'); });
-  }
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => {
-      if (!blob) { toast('Could not create the image'); resolve(); return; }
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = filename; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-      toast('Image saved');
-      resolve();
-    }, mime, 0.92);
-  });
-}
-
-const ED_PROJ_KEY = 'dailypoem_projects_v1';
-function edLoadProjects() {
-  try { const v = JSON.parse(localStorage.getItem(ED_PROJ_KEY) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
-}
-function EdSlider({ label, min, max, step, value, unit, onChange }) {
-  return (
-    <label className="ph-label" style={{ marginTop: 10 }}>{label}: {value}{unit || ''}
-      <input type="range" className="slider" min={min} max={max} step={step || 1} value={value} onChange={(e) => onChange(parseFloat(e.target.value))} />
-    </label>
-  );
-}
-
-function PhotoCardMaker({ poems, toast }) {
-  const [design, setDesign] = useState(edDefaultDesign);
-  const [selId, setSelId] = useState(null);
-  const [panel, setPanel] = useState('design');
-  const [busy, setBusy] = useState('');
-  const [zoom, setZoom] = useState(1);
-  const [guides, setGuides] = useState(false);
-  const [bgMove, setBgMove] = useState(false);
-  const [snapGuide, setSnapGuide] = useState({ v: false, h: false });
-  const [projects, setProjects] = useState(edLoadProjects);
-  const [projName, setProjName] = useState('');
-  const stageRef = useRef(null);
-  const fileRef = useRef(null);
-  const dragRef = useRef(null);
-  const pastRef = useRef([]);
-  const futureRef = useRef([]);
-  const lastKeyRef = useRef({ key: null, t: 0 });
-  const [pvW, setPvW] = useState(360);
-  const [, setTick] = useState(0);
-  const [, setFontsReady] = useState(false);
-
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return undefined;
-    const update = () => setPvW(el.clientWidth || 360);
-    update();
-    if (typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  useEffect(() => {
-    let on = true;
-    try {
-      Promise.all([
-        document.fonts.load('40px "Noto Nastaliq Urdu"'),
-        document.fonts.load('40px "Amiri"'),
-        document.fonts.load('600 40px "Playfair Display"'),
-        document.fonts.load('italic 28px "Cormorant Garamond"'),
-      ]).then(() => { if (on) setFontsReady(true); }).catch(() => { if (on) setFontsReady(true); });
-    } catch { setFontsReady(true); }
-    return () => { on = false; };
-  }, []);
-
-  const { w: W, h: H } = edDims(design);
-  const pv = pvW / W;
-  const poem = edPoemOf(design, poems);
-  const sel = design.layers.find(l => l.id === selId) || design.layers.find(l => l.kind === 'poem') || design.layers[0];
-  const entry = edColorOf(design);
-  const lightBg = !!entry.light && design.bg.type !== 'photo' && design.bg.type !== 'scene';
-  const goldInk = lightBg ? '#8a6a18' : '#d4af37';
-
-  /* ---------- history ---------- */
-  const edClone = (o) => JSON.parse(JSON.stringify(o));
-  const applyDesign = (next, key) => {
-    const now = Date.now();
-    const coalesce = key && lastKeyRef.current.key === key && now - lastKeyRef.current.t < 900;
-    if (!coalesce) {
-      pastRef.current.push(edClone(design));
-      if (pastRef.current.length > 60) pastRef.current.shift();
-      futureRef.current = [];
-    }
-    lastKeyRef.current = { key: key || null, t: now };
-    setDesign(next);
-    setTick(t => t + 1);
-  };
-  const updateDesign = (fn, key) => { const next = edClone(design); fn(next); applyDesign(next, key); };
-  const updLayer = (id, patch, key) => updateDesign((d) => {
-    const l = d.layers.find(x => x.id === id);
-    if (l) Object.assign(l, patch);
-  }, key || ('layer:' + id + ':' + Object.keys(patch).join(',')));
-  const beginHistory = () => {
-    pastRef.current.push(edClone(design));
-    if (pastRef.current.length > 60) pastRef.current.shift();
-    futureRef.current = [];
-    lastKeyRef.current = { key: null, t: 0 };
-    setTick(t => t + 1);
-  };
-  const undo = () => {
-    if (!pastRef.current.length) return;
-    futureRef.current.push(edClone(design));
-    setDesign(pastRef.current.pop());
-    lastKeyRef.current = { key: null, t: 0 };
-    setTick(t => t + 1);
-  };
-  const redo = () => {
-    if (!futureRef.current.length) return;
-    pastRef.current.push(edClone(design));
-    setDesign(futureRef.current.pop());
-    lastKeyRef.current = { key: null, t: 0 };
-    setTick(t => t + 1);
-  };
-  const canUndo = pastRef.current.length > 0;
-  const canRedo = futureRef.current.length > 0;
-
-  /* ---------- photo ---------- */
-  const onPickPhoto = (e) => {
-    const f = e.target.files && e.target.files[0];
-    if (!f) return;
-    const url = URL.createObjectURL(f);
-    const im = new Image();
-    im.onload = () => {
-      try {
-        const MAX = 1440;
-        const sc = Math.min(1, MAX / Math.max(im.naturalWidth, im.naturalHeight));
-        const c = document.createElement('canvas');
-        c.width = Math.round(im.naturalWidth * sc);
-        c.height = Math.round(im.naturalHeight * sc);
-        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL('image/jpeg', 0.86);
-        updateDesign((d) => { d.bg.type = 'photo'; d.bg.photoData = dataUrl; d.bg.offX = 0.5; d.bg.offY = 0.5; });
-        toast('Photo added');
-      } catch { toast('That photo could not be loaded'); }
-      URL.revokeObjectURL(url);
-    };
-    im.onerror = () => { URL.revokeObjectURL(url); toast('That photo could not be loaded'); };
-    im.src = url;
-    e.target.value = '';
-  };
-
-  /* ---------- drag (layers + background) ---------- */
-  const startLayerDrag = (e, layer) => {
-    e.preventDefault();
-    setSelId(layer.id);
-    if (layer.locked) return;
-    const stage = stageRef.current;
-    if (!stage) return;
-    try { stage.setPointerCapture(e.pointerId); } catch { /* noop */ }
-    beginHistory();
-    dragRef.current = { kind: 'layer', id: layer.id, sx: e.clientX, sy: e.clientY, x: layer.x, y: layer.y };
-  };
-  const onStagePointerDown = (e) => {
-    if (bgMove && (design.bg.type === 'photo' || design.bg.type === 'scene')) {
-      const stage = stageRef.current;
-      if (!stage) return;
-      try { stage.setPointerCapture(e.pointerId); } catch { /* noop */ }
-      beginHistory();
-      dragRef.current = { kind: 'bg', sx: e.clientX, sy: e.clientY, x: design.bg.offX, y: design.bg.offY };
-      return;
-    }
-    if (e.target === e.currentTarget || (e.target.classList && (e.target.classList.contains('ed-bgimg') || e.target.classList.contains('ed-shade')))) setSelId(null);
-  };
-  const onStagePointerMove = (e) => {
-    const dr = dragRef.current;
-    if (!dr) return;
-    const stage = stageRef.current;
-    if (!stage) return;
-    const r = stage.getBoundingClientRect();
-    const dx = (e.clientX - dr.sx) / r.width;
-    const dy = (e.clientY - dr.sy) / r.height;
-    if (dr.kind === 'bg') {
-      setDesign((prev) => {
-        const next = edClone(prev);
-        next.bg.offX = edClamp(dr.x - dx, 0, 1);
-        next.bg.offY = edClamp(dr.y - dy, 0, 1);
-        return next;
-      });
-      return;
-    }
-    let nx = edClamp(dr.x + dx, 0.04, 0.96);
-    let ny = edClamp(dr.y + dy, 0.03, 0.97);
-    const sv = Math.abs(nx - 0.5) < 0.02;
-    const sh = Math.abs(ny - 0.5) < 0.02;
-    if (sv) nx = 0.5;
-    if (sh) ny = 0.5;
-    setSnapGuide({ v: sv, h: sh });
-    setDesign((prev) => {
-      const next = edClone(prev);
-      const l = next.layers.find(x => x.id === dr.id);
-      if (l) { l.x = nx; l.y = ny; }
-      return next;
-    });
-  };
-  const endDrag = () => { dragRef.current = null; setSnapGuide({ v: false, h: false }); };
-
-  /* ---------- projects ---------- */
-  const saveProject = () => {
-    const name = projName.trim() || ('Design — ' + new Date().toLocaleDateString() + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-    const list = [{ id: edNewId(), name, at: Date.now(), design: edClone(design) }, ...projects].slice(0, 24);
-    try {
-      localStorage.setItem(ED_PROJ_KEY, JSON.stringify(list));
-      setProjects(list);
-      setProjName('');
-      toast('Project saved on this device');
-    } catch { toast('Storage is full — delete a saved project first'); }
-  };
-  const openProject = (p) => {
-    applyDesign(edClone(p.design));
-    setSelId(null);
-    toast('Project opened');
-  };
-  const deleteProject = (id) => {
-    const list = projects.filter(p => p.id !== id);
-    setProjects(list);
-    try { localStorage.setItem(ED_PROJ_KEY, JSON.stringify(list)); } catch { /* noop */ }
-  };
-
-  /* ---------- layers ---------- */
-  const addLayer = (kind) => {
-    const l = edTextLayer(kind, kind === 'name' ? 'Your Name' : 'New text');
-    updateDesign((d) => { d.layers.push(l); });
-    setSelId(l.id);
-    setPanel('text');
-  };
-  const moveLayer = (id, dir) => updateDesign((d) => {
-    const i = d.layers.findIndex(l => l.id === id);
-    const j = i + dir;
-    if (i < 0 || j < 0 || j >= d.layers.length) return;
-    const tmp = d.layers[i]; d.layers[i] = d.layers[j]; d.layers[j] = tmp;
-  });
-  const dupLayer = (id) => {
-    const src = design.layers.find(l => l.id === id);
-    if (!src || src.kind === 'poem') return;
-    const c = edClone(src);
-    c.id = edNewId();
-    c.name = src.name + ' copy';
-    c.y = edClamp(src.y + 0.04, 0.05, 0.95);
-    updateDesign((d) => { d.layers.push(c); });
-    setSelId(c.id);
-  };
-  const delLayer = (id) => {
-    const l = design.layers.find(x => x.id === id);
-    if (!l || l.kind === 'poem') return;
-    updateDesign((d) => { d.layers = d.layers.filter(x => x.id !== id); });
-    if (selId === id) setSelId(null);
-  };
-
-  /* ---------- export ---------- */
-  const doExport = async (kind) => {
-    if (busy) return;
-    setBusy(kind);
-    try {
-      const canvas = await edRenderCanvas(design, poems);
-      if (kind === 'share') await shareCanvasFile(canvas, toast, 'dailypoem-design.png');
-      else if (kind === 'jpg') await edSaveCanvas(canvas, 'image/jpeg', 'dailypoem-design.jpg', toast);
-      else { await edSaveCanvas(canvas, 'image/png', 'dailypoem-design.png', toast); noteAdMilestone(); }
-    } catch { toast('Export failed on this device'); }
-    setBusy('');
-  };
-
-  /* ---------- preview pieces ---------- */
-  const bgFilterCss = 'blur(' + design.bg.blur + 'px) brightness(' + design.bg.bright + '%) contrast(' + design.bg.contrast + '%) saturate(' + design.bg.sat + '%)';
-  const renderBg = () => {
-    const bg = design.bg;
-    if (bg.type === 'photo' && bg.photoData) {
-      return <img className="ed-bgimg" src={bg.photoData} alt="" style={{ filter: bgFilterCss, opacity: bg.opacity, objectPosition: (bg.offX * 100) + '% ' + (bg.offY * 100) + '%' }} />;
-    }
-    if (bg.type === 'scene') {
-      const sc = SCENES.find(x => x.id === bg.sceneId) || SCENES[0];
-      return <img className="ed-bgimg" src={sc.img} alt="" style={{ filter: bgFilterCss, opacity: bg.opacity, objectPosition: (bg.offX * 100) + '% ' + (bg.offY * 100) + '%' }} />;
-    }
-    return <div className="ed-bgimg" style={{ background: entry.css }} />;
-  };
-  const chipStyle = (layer) => layer.chip === 'dark'
-    ? { background: 'rgba(8,6,5,.48)', borderRadius: 14 }
-    : layer.chip === 'gold'
-      ? { background: 'linear-gradient(145deg, rgba(212,175,55,.92), rgba(160,120,30,.92))', borderRadius: 14 }
-      : {};
-  const layerTextFx = (layer, fsPx) => ({
-    textShadow: layer.shadow ? '0 ' + Math.max(1, fsPx * 0.05) + 'px ' + Math.max(3, fsPx * 0.32) + 'px rgba(0,0,0,' + layer.shadowStr + ')' : 'none',
-    WebkitTextStroke: layer.outline ? (Math.max(0.6, layer.outlineW * 1.6 * pv) + 'px ' + edContrast(layer.color)) : undefined,
-  });
-  const renderPoemPreview = (layer) => {
-    if (!poem) return <div style={{ padding: 16, textAlign: 'center', color: '#f3ead8', fontSize: 13 }}>Pick a poem or write your own in the Text tab</div>;
-    const lay = edPoemLayout(design, poem, layer, W, H);
-    const { L } = lay;
-    return (
-      <div style={{ padding: lay.pad * pv, ...chipStyle(layer) }}>
-        {design.ornament && <div style={{ height: lay.ornH * pv, display: 'flex', alignItems: 'center', justifyContent: 'center', color: goldInk, fontSize: Math.max(9, 24 * pv), letterSpacing: 4 }}>— ✦ —</div>}
-        {L.hasTitle && <div style={{ fontFamily: "'Playfair Display', serif", fontStyle: 'italic', fontWeight: 600, fontSize: Math.max(10, L.fs * 0.74 * pv), color: goldInk, textAlign: layer.align, height: L.titleH * pv, display: 'flex', alignItems: 'center', justifyContent: layer.align === 'center' ? 'center' : layer.align === 'left' ? 'flex-start' : 'flex-end' }}>{poem.title}</div>}
-        <div dir={L.isUr ? 'rtl' : 'ltr'} style={{ fontFamily: lay.f.stack, fontWeight: layer.bold ? 700 : (lay.f.weight ? 600 : 400), fontStyle: layer.italic && !lay.f.urdu ? 'italic' : 'normal', fontSize: L.fs * pv, lineHeight: L.step / L.fs, color: layer.color, textAlign: layer.align, letterSpacing: lay.f.urdu ? 0 : (layer.letterSpacing * pv) + 'px', ...layerTextFx(layer, L.fs * pv) }}>
-          {L.lines.map((l, i) => <div key={i}>{l}</div>)}
-        </div>
-        {L.roman.length > 0 && (
-          <div style={{ fontFamily: "'Cormorant Garamond', serif", fontStyle: 'italic', fontSize: L.rFs * pv, lineHeight: L.rStep / L.rFs, color: layer.color, opacity: 0.88, textAlign: 'center', marginTop: 14 * pv }}>
-            {L.roman.map((l, i) => <div key={i}>{l}</div>)}
-          </div>
-        )}
-        {!poem._custom && <div style={{ textAlign: 'center', color: goldInk, fontWeight: 600, fontSize: Math.max(9, L.fs * 0.58 * pv), marginTop: 10 * pv }}>— {poem.customPoet || poetOf(poem.poet).name} —</div>}
-      </div>
-    );
-  };
-  const renderTextPreview = (layer) => {
-    const lay = edTextLayout(layer, W, H);
-    return (
-      <div style={{ padding: lay.pad * pv, ...chipStyle(layer) }}>
-        <div dir={lay.isUrduText ? 'rtl' : 'ltr'} style={{ fontFamily: lay.f.stack, fontWeight: layer.bold ? 700 : (lay.f.weight ? 600 : 400), fontStyle: layer.italic && !lay.f.urdu ? 'italic' : 'normal', fontSize: lay.fs * pv, lineHeight: lay.step / lay.fs, color: layer.color, textAlign: layer.align, letterSpacing: lay.f.urdu || lay.isUrduText ? 0 : (layer.letterSpacing * pv) + 'px', whiteSpace: 'pre-wrap', ...layerTextFx(layer, lay.fs * pv) }}>
-          {lay.lines.map((l, i) => <div key={i}>{l || ' '}</div>)}
-        </div>
-      </div>
-    );
-  };
-  const layerBox = (layer) => {
-    if (layer.kind === 'poem') {
-      if (!poem) return { left: '6%', top: '30%', width: '88%' };
-      const lay = edPoemLayout(design, poem, layer, W, H);
-      return { left: lay.left * pv, top: lay.top * pv, width: lay.boxW * pv };
-    }
-    const lay = edTextLayout(layer, W, H);
-    return { left: lay.left * pv, top: lay.top * pv, width: lay.boxW * pv };
-  };
-
-  const selF = sel ? edLayerFont(sel, poem) : edFont('playfair');
-  const selIsUrduFont = !!selF.urdu;
-
-  return (
-    <div style={{ marginTop: 26 }}>
-      <div className="section-title"><h2>🖼️ Poetry Photo Studio</h2><small>Design studio</small></div>
-      <p className="muted" style={{ fontSize: 13, margin: '0 0 10px' }}>A full design studio for poetry cards — your photo, layered text, templates and pro export.</p>
-
-      {/* ---------- top bar ---------- */}
-      <div className="ed-topbar">
-        <button className="btn ed-mini" onClick={undo} disabled={!canUndo} title="Undo">↩ Undo</button>
-        <button className="btn ed-mini" onClick={redo} disabled={!canRedo} title="Redo">↪ Redo</button>
-        <button className="btn ed-mini" onClick={() => { applyDesign(edDefaultDesign()); setSelId(null); }} title="Reset design">⟲ Reset</button>
-        <button className="btn ed-mini" onClick={saveProject} title="Save project on this device">💾 Save</button>
-        <span style={{ flex: 1 }} />
-        <button className="btn ed-mini" onClick={() => doExport('png')} disabled={!!busy}>{busy === 'png' ? 'Rendering…' : 'PNG'}</button>
-        <button className="btn ed-mini" onClick={() => doExport('jpg')} disabled={!!busy}>{busy === 'jpg' ? 'Rendering…' : 'JPG'}</button>
-        <button className="btn btn-gold ed-mini" style={{ flex: '0 0 auto' }} onClick={() => doExport('share')} disabled={!!busy}>{busy === 'share' ? 'Rendering…' : '📤 Share'}</button>
-      </div>
-
-      {/* ---------- stage ---------- */}
-      <div style={{ overflowX: 'auto', marginTop: 10 }}>
-        <div style={{ width: (zoom * 100) + '%', margin: '0 auto', minWidth: '60%' }}>
-          <div className="ed-stage" ref={stageRef} style={{ aspectRatio: W + ' / ' + H, cursor: bgMove ? 'move' : 'default' }}
-            onPointerDown={onStagePointerDown} onPointerMove={onStagePointerMove} onPointerUp={endDrag} onPointerCancel={endDrag}>
-            {renderBg()}
-            <div className="ed-shade" style={{ opacity: (design.bg.darkness / 100) * 0.75 }} />
-            {design.frame !== 'none' && <div className={'ed-frame' + (design.frame === 'double' ? ' dbl' : '')} style={{ borderColor: goldInk }} />}
-            {design.layers.map((layer) => layer.hidden ? null : (
-              <div key={layer.id} className={'ed-layer' + (sel && sel.id === layer.id ? ' sel' : '')}
-                style={{ ...layerBox(layer), opacity: layer.opacity }}
-                onPointerDown={(e) => startLayerDrag(e, layer)}>
-                {layer.kind === 'poem' ? renderPoemPreview(layer) : renderTextPreview(layer)}
-              </div>
-            ))}
-            {guides && <><div className="ed-safe" /><div className="ed-gh" style={{ opacity: 0.3 }} /><div className="ed-gv" style={{ opacity: 0.3 }} /></>}
-            {snapGuide.v && <div className="ed-gv" />}
-            {snapGuide.h && <div className="ed-gh" />}
-            {design.watermark && <div className="ed-wm" style={{ color: lightBg ? '#5c4a1c' : '#f3ead8' }}>✦ DailyPoem</div>}
-          </div>
-        </div>
-      </div>
-      <div className="ed-row" style={{ justifyContent: 'space-between', marginTop: 8 }}>
-        <span className="muted" style={{ fontSize: 12 }}>{W} × {H}px{sel ? ' · ' + sel.name : ''}</span>
-        <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <button className="btn ed-mini" onClick={() => setZoom(z => edClamp(Math.round((z - 0.15) * 100) / 100, 0.6, 1.8))}>−</button>
-          <span className="muted" style={{ fontSize: 12, minWidth: 38, textAlign: 'center' }}>{Math.round(zoom * 100)}%</span>
-          <button className="btn ed-mini" onClick={() => setZoom(z => edClamp(Math.round((z + 0.15) * 100) / 100, 0.6, 1.8))}>+</button>
-          <button className={'btn ed-mini' + (guides ? ' btn-gold' : '')} style={{ flex: '0 0 auto' }} onClick={() => setGuides(g => !g)}>Guides</button>
-        </span>
-      </div>
-      <p className="muted" style={{ fontSize: 12, textAlign: 'center', margin: '6px 0 0' }}>Drag any text on the canvas to move it — it snaps to the centre.</p>
-
-      {/* ---------- panel tabs ---------- */}
-      <div className="ed-tabs">
-        {[['design', '🎨 Design'], ['bg', '🌆 Background'], ['text', '✍️ Text'], ['fx', '✨ Effects'], ['layers', '🗂 Layers']].map(([id, label]) => (
-          <button key={id} className={'ed-tab' + (panel === id ? ' on' : '')} onClick={() => setPanel(id)}>{label}</button>
-        ))}
-      </div>
-
-      <div className="ed-panel">
-        {panel === 'design' && (
-          <div>
-            <div className="ed-sec">Canvas size</div>
-            <div className="ed-row">
-              {ED_RATIOS.map(r => (
-                <button key={r.id} className={'chip' + (design.ratio === r.id ? ' on' : '')} onClick={() => updateDesign((d) => { d.ratio = r.id; })}>{r.label}</button>
-              ))}
-              <span className="muted" style={{ fontSize: 12 }}>{W} × {H}px</span>
-            </div>
-            {design.ratio === 'custom' && (
-              <div className="ed-row" style={{ marginTop: 10 }}>
-                <label className="muted" style={{ fontSize: 12.5 }}>Width <input className="field ed-num" type="number" min={600} max={2160} value={design.customW} onChange={(e) => updateDesign((d) => { d.customW = parseInt(e.target.value || '1080', 10); }, 'customW')} /></label>
-                <label className="muted" style={{ fontSize: 12.5 }}>Height <input className="field ed-num" type="number" min={600} max={2160} value={design.customH} onChange={(e) => updateDesign((d) => { d.customH = parseInt(e.target.value || '1350', 10); }, 'customH')} /></label>
-                <span className="muted" style={{ fontSize: 11.5 }}>600–2160 px each side</span>
-              </div>
-            )}
-            <div className="ed-sec">Templates — one tap, fully editable</div>
-            <div className="ed-tplgrid">
-              {ED_TEMPLATES.map(t => (
-                <button key={t.id} className="ed-tpl" style={{ background: t.css }} onClick={() => updateDesign((d) => { t.apply(d); })}>{t.name}</button>
-              ))}
-            </div>
-            <div className="ed-sec">Saved projects (on this device)</div>
-            <div className="ed-row">
-              <input className="field" style={{ flex: 1, minWidth: 150 }} placeholder="Project name (optional)" value={projName} maxLength={40} onChange={(e) => setProjName(e.target.value)} />
-              <button className="btn btn-gold" style={{ flex: '0 0 auto' }} onClick={saveProject}>💾 Save project</button>
-            </div>
-            {projects.length === 0 && <p className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>No saved projects yet — your full design (layers, photo, styles) is kept, not just a picture.</p>}
-            {projects.map(p => (
-              <div key={p.id} className="ed-projrow">
-                <span style={{ flex: 1, fontSize: 13.5 }}><b>{p.name}</b> <span className="muted" style={{ fontSize: 11.5 }}>{new Date(p.at).toLocaleDateString()}</span></span>
-                <button className="btn ed-mini" onClick={() => openProject(p)}>Open</button>
-                <button className="btn ed-mini" onClick={() => deleteProject(p.id)}>🗑</button>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {panel === 'bg' && (
-          <div>
-            <div className="ed-sec">Background type</div>
-            <div className="ed-row">
-              <button className={'chip' + (design.bg.type === 'photo' ? ' on' : '')} onClick={() => { if (design.bg.photoData) updateDesign((d) => { d.bg.type = 'photo'; }); else fileRef.current && fileRef.current.click(); }}>📷 My Photo</button>
-              <button className={'chip' + (design.bg.type === 'scene' ? ' on' : '')} onClick={() => updateDesign((d) => { d.bg.type = 'scene'; })}>🌆 Scenes</button>
-              <button className={'chip' + (design.bg.type === 'color' ? ' on' : '')} onClick={() => updateDesign((d) => { d.bg.type = 'color'; })}>🎨 Colours</button>
-              <button className={'chip' + (design.bg.type === 'gradient' ? ' on' : '')} onClick={() => updateDesign((d) => { d.bg.type = 'gradient'; })}>🌈 Gradients</button>
-              <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={onPickPhoto} />
-            </div>
-            {design.bg.type === 'photo' && (
-              <div style={{ marginTop: 10 }}>
-                <button className="btn" onClick={() => fileRef.current && fileRef.current.click()}>📷 Choose a photo</button>
-                <p className="muted" style={{ fontSize: 12, marginTop: 6 }}>Large photos are shrunk automatically so the editor stays fast.</p>
-              </div>
-            )}
-            {design.bg.type === 'scene' && (
-              <div style={{ marginTop: 10 }}>
-                <ScenePicker
-                  selectedId={design.bg.sceneId}
-                  onPick={(sc) => updateDesign((d) => { d.bg.sceneId = sc.id; })}
-                  listClassName="ed-row"
-                  renderItem={(sc, isOn, pick) => (
-                    <button key={sc.id} className={'ed-swatch' + (isOn ? ' on' : '')} style={{ backgroundImage: 'url(' + sc.img + ')', backgroundSize: 'cover' }} title={sc.label} onClick={() => pick(sc)}><span>{sc.label}</span></button>
-                  )}
-                />
-              </div>
-            )}
-            {design.bg.type === 'color' && (
-              <div className="ed-row" style={{ marginTop: 10 }}>
-                {ED_COLORS.map(c => (
-                  <button key={c.id} className={'swatch' + (design.bg.colorId === c.id ? ' on' : '')} style={{ background: c.css }} title={c.name} onClick={() => updateDesign((d) => { d.bg.colorId = c.id; })} />
-                ))}
-                <span className="muted" style={{ fontSize: 12.5 }}>{(ED_COLORS.find(c => c.id === design.bg.colorId) || ED_COLORS[0]).name}</span>
-              </div>
-            )}
-            {design.bg.type === 'gradient' && (
-              <div className="ed-row" style={{ marginTop: 10 }}>
-                {ED_GRADIENTS.map(g => (
-                  <button key={g.id} className={'ed-swatch' + (design.bg.gradientId === g.id ? ' on' : '')} style={{ background: g.css }} title={g.name} onClick={() => updateDesign((d) => { d.bg.gradientId = g.id; })}><span>{g.name}</span></button>
-                ))}
-              </div>
-            )}
-            {(design.bg.type === 'photo' || design.bg.type === 'scene') && (
-              <>
-                <div className="ed-sec">Photo adjustments</div>
-                <EdSlider label="Blur" min={0} max={12} value={design.bg.blur} onChange={(v) => updateDesign((d) => { d.bg.blur = v; }, 'bg:blur')} />
-                <EdSlider label="Brightness" min={40} max={140} value={design.bg.bright} unit="%" onChange={(v) => updateDesign((d) => { d.bg.bright = v; }, 'bg:bright')} />
-                <EdSlider label="Contrast" min={40} max={140} value={design.bg.contrast} unit="%" onChange={(v) => updateDesign((d) => { d.bg.contrast = v; }, 'bg:contrast')} />
-                <EdSlider label="Saturation" min={0} max={200} value={design.bg.sat} unit="%" onChange={(v) => updateDesign((d) => { d.bg.sat = v; }, 'bg:sat')} />
-                <EdSlider label="Image opacity" min={20} max={100} value={Math.round(design.bg.opacity * 100)} unit="%" onChange={(v) => updateDesign((d) => { d.bg.opacity = v / 100; }, 'bg:opacity')} />
-                <div className="ed-row" style={{ marginTop: 12 }}>
-                  <button className={'chip' + (bgMove ? ' on' : '')} onClick={() => setBgMove(m => !m)}>✥ Move background: {bgMove ? 'On' : 'Off'}</button>
-                  <span className="muted" style={{ fontSize: 12 }}>Drag the canvas to reposition the photo</span>
-                </div>
-              </>
-            )}
-            <EdSlider label="Dark overlay (text readability)" min={0} max={95} value={design.bg.darkness} unit="%" onChange={(v) => updateDesign((d) => { d.bg.darkness = v; }, 'bg:darkness')} />
-          </div>
-        )}
-
-        {panel === 'text' && sel && (
-          <div>
-            <div className="ed-sec">Poem source</div>
-            <div className="ed-row">
-              <button className={'chip' + (!design.useCustom ? ' on' : '')} onClick={() => updateDesign((d) => { d.useCustom = false; })}>From library</button>
-              <button className={'chip' + (design.useCustom ? ' on' : '')} onClick={() => updateDesign((d) => { d.useCustom = true; })}>Write my own</button>
-            </div>
-            {!design.useCustom && (
-              <select className="field" style={{ marginTop: 10 }} value={poem && !poem._custom ? poem.id : ''} onChange={(e) => updateDesign((d) => { d.poemId = e.target.value; })}>
-                {poems.map(p => <option key={p.id} value={p.id}>{p.lang === 'en' ? p.title : (p.roman ? p.roman[0] : p.id)} — {poetOf(p.poet).name}</option>)}
-              </select>
-            )}
-            {design.useCustom && (
-              <div style={{ marginTop: 10 }}>
-                <textarea className="field" rows={5} placeholder={'Write or paste your poetry — one line per line…'} value={design.customText} onChange={(e) => updateDesign((d) => { d.customText = e.target.value; }, 'customText')} />
-                <button className="btn ed-mini" style={{ marginTop: 8 }} onClick={async () => {
-                  try { const t = await navigator.clipboard.readText(); if (t) updateDesign((d) => { d.customText = t; }); else toast('Clipboard is empty'); }
-                  catch { toast('Paste is not allowed here — long-press the box and tap Paste'); }
-                }}>📋 Paste from clipboard</button>
-              </div>
-            )}
-            <div className="ed-sec">Layer: {sel.name}</div>
-            {sel.kind !== 'poem' && (
-              <textarea className="field" rows={3} value={sel.text} onChange={(e) => updLayer(sel.id, { text: e.target.value }, 'text:' + sel.id)} />
-            )}
-            <div className="ed-sec">Font</div>
-            <div className="ed-row">
-              {sel.kind === 'poem' && <button className={'chip' + (sel.font === 'auto' ? ' on' : '')} onClick={() => updLayer(sel.id, { font: 'auto' })}>Auto</button>}
-              {ED_FONTS.map(f => (
-                <button key={f.id} className={'chip' + (sel.font === f.id ? ' on' : '')} style={{ fontFamily: f.stack }} onClick={() => updLayer(sel.id, { font: f.id })}>{f.name}</button>
-              ))}
-            </div>
-            <EdSlider label={sel.kind === 'poem' ? 'Text size' : 'Font size (px)'} min={sel.kind === 'poem' ? 60 : 22} max={sel.kind === 'poem' ? 155 : 120} step={sel.kind === 'poem' ? 1 : 1} value={sel.kind === 'poem' ? Math.round(sel.size * 100) : sel.size} unit={sel.kind === 'poem' ? '%' : 'px'} onChange={(v) => updLayer(sel.id, { size: sel.kind === 'poem' ? v / 100 : v }, 'size:' + sel.id)} />
-            <EdSlider label="Block width" min={50} max={100} value={Math.round(sel.w * 100)} unit="%" onChange={(v) => updLayer(sel.id, { w: v / 100 }, 'w:' + sel.id)} />
-            <EdSlider label="Opacity" min={15} max={100} value={Math.round(sel.opacity * 100)} unit="%" onChange={(v) => updLayer(sel.id, { opacity: v / 100 }, 'op:' + sel.id)} />
-            <EdSlider label="Line spacing" min={80} max={160} value={Math.round(sel.lineHeight * 100)} unit="%" onChange={(v) => updLayer(sel.id, { lineHeight: v / 100 }, 'lh:' + sel.id)} />
-            {!selIsUrduFont && <EdSlider label="Letter spacing" min={0} max={12} value={sel.letterSpacing} unit="px" onChange={(v) => updLayer(sel.id, { letterSpacing: v }, 'ls:' + sel.id)} />}
-            {selIsUrduFont && <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>Letter spacing is off for Urdu fonts — it would break the joined letters.</p>}
-            <div className="ed-sec">Colour & alignment</div>
-            <div className="ed-row">
-              {TEXT_COLORS.map(t => (
-                <button key={t.id} className={'btn ed-mini' + (sel.color === t.hex ? ' btn-gold' : '')} style={{ flex: '0 0 auto' }} onClick={() => updLayer(sel.id, { color: t.hex })}><span style={{ display: 'inline-block', width: 11, height: 11, borderRadius: '50%', background: t.hex, border: '1px solid rgba(128,128,128,.5)' }} />{t.name}</button>
-              ))}
-              <input type="color" className="ed-colorpick" value={sel.color} onChange={(e) => updLayer(sel.id, { color: e.target.value }, 'color:' + sel.id)} />
-              <span style={{ flex: 1 }} />
-              {[['left', '⬅ Left'], ['center', '↔ Centre'], ['right', 'Right ➡']].map(([a, label]) => (
-                <button key={a} className={'btn ed-mini' + (sel.align === a ? ' btn-gold' : '')} style={{ flex: '0 0 auto' }} onClick={() => updLayer(sel.id, { align: a })}>{label}</button>
-              ))}
-            </div>
-            <div className="ed-row" style={{ marginTop: 10 }}>
-              <button className={'chip' + (sel.bold ? ' on' : '')} onClick={() => updLayer(sel.id, { bold: !sel.bold })}><b>Bold</b></button>
-              <button className={'chip' + (sel.italic ? ' on' : '')} disabled={selIsUrduFont} onClick={() => updLayer(sel.id, { italic: !sel.italic })}><i>Italic</i></button>
-              {selIsUrduFont && <span className="muted" style={{ fontSize: 12 }}>Italic is not available for Urdu fonts</span>}
-            </div>
-            <div className="ed-sec">Shadow, outline & backing</div>
-            <div className="ed-row">
-              <button className={'chip' + (sel.shadow ? ' on' : '')} onClick={() => updLayer(sel.id, { shadow: !sel.shadow })}>Shadow</button>
-              <button className={'chip' + (sel.outline ? ' on' : '')} onClick={() => updLayer(sel.id, { outline: !sel.outline })}>Outline</button>
-              {[['none', 'No backing'], ['dark', 'Dark pill'], ['gold', 'Gold pill']].map(([c, label]) => (
-                <button key={c} className={'chip' + (sel.chip === c ? ' on' : '')} onClick={() => updLayer(sel.id, { chip: c })}>{label}</button>
-              ))}
-            </div>
-            {sel.shadow && <EdSlider label="Shadow strength" min={0} max={100} value={Math.round(sel.shadowStr * 100)} unit="%" onChange={(v) => updLayer(sel.id, { shadowStr: v / 100 }, 'sh:' + sel.id)} />}
-            {sel.outline && <EdSlider label="Outline width" min={1} max={6} value={sel.outlineW} unit="px" onChange={(v) => updLayer(sel.id, { outlineW: v }, 'ow:' + sel.id)} />}
-            <div className="ed-sec">Position</div>
-            <EdSlider label="Vertical position" min={4} max={96} value={Math.round(sel.y * 100)} unit="%" onChange={(v) => updLayer(sel.id, { y: v / 100 }, 'y:' + sel.id)} />
-            <EdSlider label="Horizontal position" min={4} max={96} value={Math.round(sel.x * 100)} unit="%" onChange={(v) => updLayer(sel.id, { x: v / 100 }, 'x:' + sel.id)} />
-          </div>
-        )}
-
-        {panel === 'fx' && (
-          <div>
-            <div className="ed-sec">Frame</div>
-            <div className="ed-row">
-              {[['none', 'No frame'], ['thin', 'Thin gold'], ['double', 'Double']].map(([f, label]) => (
-                <button key={f} className={'chip' + (design.frame === f ? ' on' : '')} onClick={() => updateDesign((d) => { d.frame = f; })}>{label}</button>
-              ))}
-            </div>
-            <div className="ed-sec">Decorations</div>
-            <div className="ed-row">
-              <button className={'chip' + (design.ornament ? ' on' : '')} onClick={() => updateDesign((d) => { d.ornament = !d.ornament; })}>— ✦ — ornament above poem</button>
-              <button className={'chip' + (design.watermark ? ' on' : '')} onClick={() => updateDesign((d) => { d.watermark = !d.watermark; })}>DailyPoem watermark</button>
-            </div>
-            <p className="muted" style={{ fontSize: 12.5, marginTop: 10, lineHeight: 1.6 }}>The watermark is a small “✦ DailyPoem” in the bottom corner of the exported image. Turn it off any time. Text glow, shadow and outline live in the Text tab, per layer.</p>
-          </div>
-        )}
-
-        {panel === 'layers' && (
-          <div>
-            <div className="ed-row">
-              <button className="btn" onClick={() => addLayer('text')}>＋ Add text</button>
-              <button className="btn" onClick={() => addLayer('name')}>✍ Add your name</button>
-            </div>
-            <div style={{ marginTop: 12 }}>
-              {[...design.layers].reverse().map((layer) => (
-                <div key={layer.id} className={'ed-layerrow' + (sel && sel.id === layer.id ? ' sel' : '')} onClick={() => setSelId(layer.id)}>
-                  <span style={{ fontSize: 15 }}>{layer.kind === 'poem' ? '📜' : layer.kind === 'name' ? '✍' : '🔤'}</span>
-                  <input className="field ed-layername" value={layer.name} maxLength={24} onClick={(e) => e.stopPropagation()} onChange={(e) => updLayer(layer.id, { name: e.target.value }, 'name:' + layer.id)} />
-                  <button className="btn ed-mini" title="Move up (on top)" onClick={(e) => { e.stopPropagation(); moveLayer(layer.id, 1); }}>⬆</button>
-                  <button className="btn ed-mini" title="Move down" onClick={(e) => { e.stopPropagation(); moveLayer(layer.id, -1); }}>⬇</button>
-                  <button className="btn ed-mini" title={layer.hidden ? 'Show' : 'Hide'} onClick={(e) => { e.stopPropagation(); updLayer(layer.id, { hidden: !layer.hidden }); }}>{layer.hidden ? '🙈' : '👁'}</button>
-                  <button className="btn ed-mini" title={layer.locked ? 'Unlock' : 'Lock'} onClick={(e) => { e.stopPropagation(); updLayer(layer.id, { locked: !layer.locked }); }}>{layer.locked ? '🔒' : '🔓'}</button>
-                  {layer.kind !== 'poem' && <button className="btn ed-mini" title="Duplicate" onClick={(e) => { e.stopPropagation(); dupLayer(layer.id); }}>⧉</button>}
-                  {layer.kind !== 'poem' && <button className="btn ed-mini" title="Delete" onClick={(e) => { e.stopPropagation(); delLayer(layer.id); }}>🗑</button>}
-                </div>
-              ))}
-            </div>
-            <p className="muted" style={{ fontSize: 12, marginTop: 6 }}>Top row = front-most layer. The Poem layer can be hidden but not deleted. Locked layers cannot be dragged.</p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
 
 
 /* ---------------- Intro splash ---------------- */
@@ -2939,6 +1315,9 @@ export default function App() {
     })();
     return () => { live = false; };
   }, []);
+  /* Notification schedulers (module level) ke liye taaza data ka mirror —
+     bodies hamesha maujooda poems/novels se banti hain */
+  useEffect(() => { setNotifData(poems, novels); }, [poems, novels]);
   const novelsPub = useMemo(
     () => novels.map(nv => ({ nv, published: publishedOf(nv) })),
     [novels],
@@ -3376,7 +1755,7 @@ export default function App() {
           </>
         )}
 
-        {tab === 'more' && moreView === 'create' && <PhotoCardMaker poems={poems} toast={toast} />}
+        {tab === 'more' && moreView === 'create' && (<Suspense fallback={null}><PhotoCardMaker poems={poems} toast={toast} /></Suspense>)}
 
       {tab === 'novel' && <NovelScreen toast={toast} novels={novels} openRequest={novelOpenReq} onConsumeOpenRequest={() => setNovelOpenReq(null)} />}
 
@@ -3469,7 +1848,7 @@ export default function App() {
       </nav>
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
-      {reel && <ReelPlayer poem={reel.poem} scene={reel.scene} onClose={() => { setReel(null); stopSpeak(); }} toast={toast} anim={reelAnim} onAnimChange={setReelAnim} lang={lang || 'ur'} />}
+      {reel && (<Suspense fallback={null}><ReelPlayer poem={reel.poem} scene={reel.scene} onClose={() => { setReel(null); stopSpeak(); }} toast={toast} anim={reelAnim} onAnimChange={setReelAnim} lang={lang || 'ur'} /></Suspense>)}
     </div>
   );
 }
