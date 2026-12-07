@@ -171,7 +171,7 @@ input, textarea { font-family: inherit; }
 .ncover-syn { color: var(--muted); font-size: 13.5px; line-height: 1.65; margin: 14px 0; }
 .ncover-meta { font-size: 12px; color: var(--gold); font-weight: 600; }
 .ncover-img { width: 100%; max-width: 320px; aspect-ratio: 2/3; object-fit: cover; border-radius: 14px; display: block; margin: 0 auto 14px; }
-.ncover-img-lib { width: 100%; height: 270px; object-fit: cover; object-position: center 25%; border-radius: 12px; display: block; margin-bottom: 12px; }
+.ncover-img-lib { width: 100%; aspect-ratio: 16/9; object-fit: cover; object-position: center; border-radius: 12px; display: block; margin-bottom: 12px; background: #141210; }
 .ep-row { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; cursor: pointer; }
 .ep-num { width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--gold); color: var(--gold); display: flex; align-items: center; justify-content: center; font-weight: 700; flex: none; }
 .ep-urdu { font-family: 'Noto Nastaliq Urdu', serif; font-size: 17px; color: var(--cream); line-height: 1.9; }

@@ -595,7 +595,7 @@ function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
         return (
           <div key={nv.id} className="ncover ncover-tap lib-card" onClick={() => setActiveId(nv.id)}>
             {nv.id === 'qaidi-e-baras' && <span className="feat-badge">✦ New</span>}
-            {nv.cover && <img className="ncover-img-lib" src={nv.cover} alt={nv.title + ' cover'} loading="lazy" />}
+            {(nv.banner || nv.cover) && <img className="ncover-img-lib" src={nv.banner || nv.cover} alt={nv.title + ' cover'} loading="lazy" />}
             <div className="ncover-urdu" dir="rtl">{nv.urduTitle}</div>
             <div className="ncover-title">{nv.title}</div>
             <span className="tag">{nv.genre || 'Drama'}</span>
