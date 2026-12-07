@@ -595,6 +595,7 @@ function NovelScreen({ toast, novels, openRequest, onConsumeOpenRequest }) {
         return (
           <div key={nv.id} className="ncover ncover-tap lib-card" onClick={() => setActiveId(nv.id)}>
             {nv.id === 'qaidi-e-baras' && <span className="feat-badge">✦ New</span>}
+            {lsGet(novelFavKey(nv.id), '') === '1' && <span className="feat-badge" style={{ marginLeft: 8 }}>❤️ Favourite</span>}
             {(nv.banner || nv.cover) && <img className="ncover-img-lib" src={nv.banner || nv.cover} alt={nv.title + ' cover'} loading="lazy" />}
             <div className="ncover-urdu" dir="rtl">{nv.urduTitle}</div>
             <div className="ncover-title">{nv.title}</div>
@@ -1828,6 +1829,23 @@ export default function App() {
           <>
             <div style={{ marginTop: 14 }}><button className="btn" onClick={() => setMoreView('menu')}>← More</button></div>
             <div className="section-title"><h2>Saved</h2><small>{favPoems.length} poems</small></div>
+            {(() => {
+              const fn = novels.filter(nv => lsGet(novelFavKey(nv.id), '') === '1');
+              if (!fn.length) return null;
+              return (<>
+                <div className="section-title" style={{ marginTop: 18 }}><h2>Favourite Novels</h2><small>{fn.length} {fn.length === 1 ? 'novel' : 'novels'}</small></div>
+                {fn.map(nv => (
+                  <div key={nv.id} className="cont-card" style={{ marginTop: 10 }} onClick={() => openNovelDetail(nv.id)}>
+                    {(nv.banner || nv.cover) && <img src={nv.banner || nv.cover} alt="" style={{ width: 76, height: 43, objectFit: 'cover', borderRadius: 8, flex: 'none' }} />}
+                    <div style={{ flex: 1 }}>
+                      <b style={{ fontSize: 14.5 }}>{nv.title}</b>
+                      <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>{nv.urduTitle} · {publishedOf(nv).length} episodes</div>
+                    </div>
+                    <span style={{ fontSize: 18 }}>❤️</span>
+                  </div>
+                ))}
+              </>);
+            })()}
             {favPoems.length === 0 && (
               <div className="empty"><span className="big">🤍</span>Nothing saved yet.<br />Tap the heart on any poem and it will be saved here.
                 <div style={{ display: 'flex', justifyContent: 'center', marginTop: 14 }}>
