@@ -6727,6 +6727,92 @@
         "and I keep answering it with a quieter heart —",
         "some goodbyes do not leave; they learn to live here."
       ]
+    },
+    {
+      "id": "l66",
+      "lang": "ur",
+      "poet": "laila",
+      "category": "zindagi",
+      "urdu": [
+        "زندگی نے مجھے ہر موڑ پر آزمایا ہے",
+        "کبھی ہنسایا ہے، کبھی خاموشی سے رلایا ہے",
+        "جو کھو گیا، وہ سبق بن کر ساتھ رہ گیا",
+        "جو مل گیا، اسے شکر سے گلے لگایا ہے",
+        "اب ہر صبح کو نئی شروعات سمجھ کر جیتی ہوں"
+      ],
+      "roman": [
+        "Zindagi ne mujhe har mor par aazmaya hai",
+        "Kabhi hansaya hai, kabhi khamoshi se rulaya hai",
+        "Jo kho gaya, woh sabaq ban kar saath reh gaya",
+        "Jo mil gaya, usay shukr se galay lagaya hai",
+        "Ab har subah ko nayi shuruaat samajh kar jeeti hoon"
+      ],
+      "hi": [
+        "ज़िंदगी ने मुझे हर मोड़ पर आज़माया है",
+        "कभी हँसाया है, कभी ख़ामोशी से रुलाया है",
+        "जो खो गया, वह सबक़ बन कर साथ रह गया",
+        "जो मिल गया, उसे शुक्र से गले लगाया है",
+        "अब हर सुबह को नई शुरुआत समझ कर जीती हूँ"
+      ],
+      "english": [
+        "Life has tested me at every turn;",
+        "sometimes it made me laugh, sometimes it made me weep in silence.",
+        "What was lost stayed with me as a lesson,",
+        "and what I received, I embraced with gratitude.",
+        "Now I live each morning as a new beginning."
+      ]
+    },
+    {
+      "id": "e58",
+      "lang": "en",
+      "poet": "laila",
+      "category": "umeed",
+      "title": "A Small Light Is Enough",
+      "lines": [
+        "I stopped asking the night to end all at once,",
+        "and lit one small lamp for the road I could see.",
+        "Hope is not thunder; it is a hand on the door,",
+        "quietly saying, try once more, gently —",
+        "and somehow, that is enough to begin again."
+      ]
+    },
+    {
+      "id": "l67",
+      "lang": "ur",
+      "poet": "laila",
+      "category": "attitude",
+      "urdu": [
+        "میں اپنی راہ خود بناتی ہوں، کسی کے نقشِ قدم پر نہیں چلتی",
+        "جو مجھے کم سمجھے، اس کی سوچ پر نہیں رکتی",
+        "ٹھوکر کھا کر بھی مسکرانا میری پہچان ہے",
+        "میں گِر کر اٹھتی ہوں، ہار مان کر نہیں بیٹھتی",
+        "میری خاموشی کو کمزوری نہ سمجھنا کبھی",
+        "میں وقت آنے پر جواب بھی دیتی ہوں، شور نہیں کرتی"
+      ],
+      "roman": [
+        "Main apni raah khud banati hoon, kisi ke naqsh-e-qadam par nahi chalti",
+        "Jo mujhe kam samjhe, us ki soch par nahi rukti",
+        "Thokar kha kar bhi muskurana meri pehchan hai",
+        "Main gir kar uthti hoon, haar maan kar nahi baithti",
+        "Meri khamoshi ko kamzori na samajhna kabhi",
+        "Main waqt aane par jawab bhi deti hoon, shor nahi karti"
+      ],
+      "hi": [
+        "मैं अपनी राह ख़ुद बनाती हूँ, किसी के नक़्श-ए-क़दम पर नहीं चलती",
+        "जो मुझे कम समझे, उस की सोच पर नहीं रुकती",
+        "ठोकर खा कर भी मुस्कुराना मेरी पहचान है",
+        "मैं गिर कर उठती हूँ, हार मान कर नहीं बैठती",
+        "मेरी ख़ामोशी को कमज़ोरी न समझना कभी",
+        "मैं वक़्त आने पर जवाब भी देती हूँ, शोर नहीं करती"
+      ],
+      "english": [
+        "I make my own road; I do not walk in anyone's footsteps.",
+        "Whoever thinks little of me, I do not stop for their opinion.",
+        "Smiling even after stumbling is who I am;",
+        "I fall and rise again — I never sit down accepting defeat.",
+        "Never mistake my silence for weakness:",
+        "when the time comes, I answer too — I just do not make noise."
+      ]
     }
   ]
 }
